@@ -29,7 +29,7 @@ class HttpService:
     def __init__(self,state,sites,base,session_factory=SiteSession):
         self.state=state;self.sites={s.origin:s for s in sites};self.base=base;self.factory=session_factory
         if not self.sites:raise ValueError('at least one configured site required')
-        self.grants={};self.logins={};self.active={};self.pending=set();self.reaper=None
+        self.grants={};self.logins={};self.active={};self.pending=set();self.reaper=None;self.subject_allowed=lambda subject:True
 
     def site(self,website):
         origin=website.rstrip('/')
@@ -43,6 +43,7 @@ class HttpService:
 
     @asynccontextmanager
     async def operation(self,subject,origin):
+        if not self.subject_allowed(subject):raise ValueError('connection expired or revoked')
         # Admission is synchronous before the first await; single ASGI process.
         living={h.subject for h in self.logins.values()}|set(self.active)
         if subject not in living and len(living)>=20:raise Busy('20 active users; retry shortly')
@@ -56,9 +57,9 @@ class HttpService:
 
     async def reap(self):
         now=time.monotonic()
-        self.grants={k:v for k,v in self.grants.items() if v[2]>now}
+        self.grants={k:v for k,v in self.grants.items() if v[2]>now and self.subject_allowed(v[0])}
         for key,h in list(self.logins.items()):
-            if h.expires<=now and (h.subject,h.site) not in self.pending:
+            if (h.expires<=now or not self.subject_allowed(h.subject)) and (h.subject,h.site) not in self.pending:
                 self.logins.pop(key,None);await h.session.close()
 
     async def start(self):
@@ -97,7 +98,7 @@ class HttpService:
         """A consumed grant may resume only with its original live session cookie."""
         await self.reap()
         h=self.logins.get(State.digest(access))
-        if h is None or h.expires<=time.monotonic() or not secrets.compare_digest(h.grant_digest,State.digest(grant)):
+        if h is None or not self.subject_allowed(h.subject) or h.expires<=time.monotonic() or not secrets.compare_digest(h.grant_digest,State.digest(grant)):
             return False
         return True
 

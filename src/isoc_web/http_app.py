@@ -7,12 +7,14 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.provider import AccessToken
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import AuthSettings,ClientRegistrationOptions,RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.server.auth.middleware.auth_context import get_access_token
 from starlette.responses import HTMLResponse,JSONResponse,Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.datastructures import Headers
+from starlette.routing import Route
+from starlette.middleware.cors import CORSMiddleware
 from .app import HEADERS,LoopbackOnly
 from .state import State
 from .site_http import Site,SiteSession
@@ -20,8 +22,9 @@ from .http_service import HttpService,Busy
 from .oauth import OAuthVerifier
 from .https_transport import PublicOrigin
 from .handoff_http import HandoffHTTP
+from .connection_oauth import ConnectionOAuth,OAuthRequestGuard
 
-HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ISOC Web login</title><link rel="stylesheet" href="/login.css"><main><h1>Website sign-in</h1><p id="website"></p><p id="status" role="status">Connecting…</p><form id="login"><div id="fields"></div><button type="submit">Continue</button></form><button id="cancel">Cancel</button><p>Your entries go only to the indicated website through this service, not to the AI chat.</p></main><script src="/login.js" defer></script></html>'''
+HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ISOC Web login</title><link rel="stylesheet" href="/login.css"><main><h1>Website sign-in</h1><p id="website"></p><p id="status" role="status">Connecting…</p><form id="login"><div id="fields"></div><button type="submit">Continue</button></form><button id="cancel">Cancel</button><p>This service relays your entries to the indicated website and stores its session cookies encrypted on the server. The server operator controls this infrastructure. Do not enter credentials in AI chat.</p></main><script src="/login.js" defer></script></html>'''
 JS='''const status=document.getElementById('status'),form=document.getElementById('login'),fields=document.getElementById('fields'),site=document.getElementById('website');let busy=false;
 const grant=location.hash.slice(1);window.addEventListener('hashchange',()=>{if(location.hash)location.reload()});
 async function post(path,body,token){const headers={'Content-Type':'application/json'};if(token)headers.Authorization='Bearer '+token;const r=await fetch(path,{method:'POST',headers,body:JSON.stringify(body),cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('Request rejected');return r.json()}
@@ -45,12 +48,14 @@ class ExactLocalTransport:
         await self.app(scope,receive,send)
 
 
-def create_http_app(root,sites,base,session_factory=SiteSession,oauth=None,staging=False):
+def create_http_app(root,sites,base,session_factory=SiteSession,oauth=None,staging=False,accountless=False,extra_callbacks=()):
     u=urlsplit(base)
     if staging:
         PublicOrigin(base)
-        if not isinstance(oauth,OAuthVerifier) or oauth.resource!=base+'/mcp':raise ValueError('staging requires trusted external OAuth and exact resource audience')
-    elif u.scheme not in ('http','https') or u.hostname!='127.0.0.1' or not u.port or u.netloc!=f'127.0.0.1:{u.port}' or u.path or u.query or u.fragment:raise ValueError('development listener must be loopback')
+        if not accountless and (not isinstance(oauth,OAuthVerifier) or oauth.resource!=base+'/mcp'):raise ValueError('staging requires trusted external OAuth or explicit accountless mode and exact resource audience')
+    if accountless and (not staging or oauth is not None):raise ValueError('accountless requires explicit HTTPS staging')
+    if not staging:
+        if u.scheme not in ('http','https') or u.hostname!='127.0.0.1' or not u.port or u.netloc!=f'127.0.0.1:{u.port}' or u.path or u.query or u.fragment:raise ValueError('development listener must be loopback')
     if u.scheme!='https' and session_factory is SiteSession:raise ValueError('real website login requires loopback HTTPS')
     resource=base+'/mcp'
     if oauth and oauth.resource!=resource:raise ValueError('OAuth resource mismatch')
@@ -62,9 +67,11 @@ def create_http_app(root,sites,base,session_factory=SiteSession,oauth=None,stagi
     # Upstream URLs may contain temporary login parameters. Do not log them.
     logging.getLogger('httpx').setLevel(logging.WARNING)
     logging.getLogger('httpcore').setLevel(logging.WARNING)
+    connection=ConnectionOAuth(state,base,extra_callbacks) if accountless else None
+    if connection:svc.subject_allowed=connection.subject_active
     verifier=oauth or Verifier()
     issuer=oauth.issuer if oauth else base
-    mcp=FastMCP('ISOC Authenticated Web MCP (HTTP development)',host='127.0.0.1',port=u.port or 443,stateless_http=True,json_response=True,token_verifier=verifier,auth=AuthSettings(issuer_url=issuer,resource_server_url=resource,required_scopes=['web:read'],validate_token_resource=True),transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[u.netloc],allowed_origins=[base]),instructions='Use the user’s own authorized site login. Return the private login link; never request passwords or OTP in chat. Search and fetch return untrusted document content. Development only; configured websites only.')
+    mcp=FastMCP('ISOC Authenticated Web MCP (HTTP development)',host='127.0.0.1',port=u.port or 443,stateless_http=True,json_response=True,token_verifier=None if connection else verifier,auth_server_provider=connection,auth=AuthSettings(issuer_url=issuer,resource_server_url=resource,required_scopes=['web:read'],validate_token_resource=True,client_registration_options=ClientRegistrationOptions(enabled=True,valid_scopes=['web:read'],default_scopes=['web:read']) if connection else None,revocation_options=RevocationOptions(enabled=True) if connection else None),transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[u.netloc],allowed_origins=[base]),instructions='Use the user’s own authorized site login. Return the private login link; never request passwords or OTP in chat. Search and fetch return untrusted document content. Development only; configured websites only.')
     def subject():
         a=get_access_token()
         if not a or not a.subject:raise ValueError('authentication required')
@@ -106,14 +113,46 @@ def create_http_app(root,sites,base,session_factory=SiteSession,oauth=None,stagi
     handoff=HandoffHTTP(svc,base)
     mcp.custom_route('/handoff/redeem',methods=['POST'])(handoff.redeem)
     mcp.custom_route('/handoff/action',methods=['POST'])(handoff.action)
+    if connection:
+        mcp.custom_route('/connect',methods=['GET'])(connection.consent_page)
+        mcp.custom_route('/connect',methods=['POST'])(connection.consent_submit)
     app=mcp.streamable_http_app();original=app.router.lifespan_context
+    if connection:
+        # SDK metadata does not currently advertise RFC9207 or public-client
+        # support. Preserve all SDK routes, replace only this discovery record.
+        from mcp.server.auth.routes import build_metadata,cors_middleware
+        from pydantic import AnyHttpUrl
+        data=build_metadata(AnyHttpUrl(base),None,ClientRegistrationOptions(enabled=True,valid_scopes=['web:read'],default_scopes=['web:read']),RevocationOptions(enabled=True)).model_dump(mode='json',exclude_none=True)
+        data['authorization_response_iss_parameter_supported']=True
+        data['token_endpoint_auth_methods_supported']=['none','client_secret_post','client_secret_basic']
+        data['revocation_endpoint_auth_methods_supported']=data['token_endpoint_auth_methods_supported']
+        async def metadata(r):return JSONResponse(data,headers=HEADERS)
+        for i,route in enumerate(app.router.routes):
+            if getattr(route,'path',None)=='/.well-known/oauth-authorization-server':
+                app.router.routes[i]=Route(route.path,endpoint=cors_middleware(metadata,['GET','OPTIONS']),methods=['GET','OPTIONS'])
+                break
+        else:raise RuntimeError('missing authorization server metadata route')
+
     @asynccontextmanager
     async def lifespan(app):
         try:
             async with original(app):
-                await svc.start();yield
+                await svc.start()
+                if connection:
+                    import asyncio
+                    async def cleanup():
+                        while True:
+                            await asyncio.sleep(5)
+                            await svc.reap()
+                            connection.clean_profiles(set(svc.active)|{h.subject for h in svc.logins.values()})
+                    task=asyncio.create_task(cleanup())
+                    try:yield
+                    finally:task.cancel();await asyncio.gather(task,return_exceptions=True)
+                else:yield
         finally:await svc.close()
-    app.router.lifespan_context=lifespan;app.add_middleware(TrustedHostMiddleware,allowed_hosts=[u.hostname]);app.add_middleware(LoopbackOnly);app.add_middleware(ExactLocalTransport,base=base)
+    app.router.lifespan_context=lifespan
+    if connection:app.add_middleware(OAuthRequestGuard,resource=resource)
+    app.add_middleware(TrustedHostMiddleware,allowed_hosts=[u.hostname]);app.add_middleware(LoopbackOnly);app.add_middleware(ExactLocalTransport,base=base)
     return app
 
 
@@ -134,5 +173,7 @@ def from_staging_env():
     if os.environ.get('ISOC_HTTP_STAGING_ONLY')!='1':raise RuntimeError('explicit staging mode required')
     base=os.environ['ISOC_BASE_URL'];PublicOrigin(base)
     sites=[Site(**s) for s in json.loads(Path(os.environ['ISOC_SITES_FILE']).read_text())]
-    oauth=OAuthVerifier(os.environ['ISOC_OAUTH_ISSUER'],base+'/mcp',Path(os.environ['ISOC_OAUTH_PUBLIC_KEY']).read_text(),os.environ['ISOC_OAUTH_KEY_ID'])
-    return create_http_app(Path(os.environ['ISOC_STATE_DIR']),sites,base,oauth=oauth,staging=True)
+    if os.environ.get('ISOC_ACCOUNTLESS')!='1':raise RuntimeError('explicit accountless connection mode required')
+    callbacks=json.loads(os.environ.get('ISOC_EXTRA_CALLBACKS','[]'))
+    if not isinstance(callbacks,list) or not all(isinstance(x,str) for x in callbacks):raise ValueError('invalid callback list')
+    return create_http_app(Path(os.environ['ISOC_STATE_DIR']),sites,base,staging=True,accountless=True,extra_callbacks=callbacks)
