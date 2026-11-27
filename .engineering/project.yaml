@@ -1,35 +1,32 @@
 engineering_system:
-  version: "1.7.0"
+  version: 1.7.0
   policy_epoch: 26
   governance_epoch: 12
   mode: adopted
-  baseline: "141bd3fcad6f95d3a382e91fdc351ae0a54819a4"
-  ci_mode: "shared"
+  baseline: 58c2aef219f30a3da8ab75a2f14b2578507d81f9
+  ci_mode: shared
   native_ci_workflows: []
-  merge_gate_status: "unknown"
-
+  merge_gate_status: unknown
 project:
-  name: "isoc-authenticated-web-mcp"
-  type: "python-service"
-  maturity: "experimental"
+  name: isoc-authenticated-web-mcp
+  type: python-service
+  maturity: experimental
   user_facing: true
-  primary_user_surface: "mixed"
-
+  primary_user_surface: mixed
 domains:
-  - "core"
-
+- core
 platforms:
-  - "github-actions"
-  - "linux"
-
+- github-actions
+- linux
 operations:
   production_oriented: false
   runbook_required: false
   incident_response_required: false
   persistent_state: true
-  runbook_paths: ["docs/OPERATIONS.md"]
-  health_command: ""
-  backup_command: "python -m isoc_web.backup STOPPED_PRIVATE_STATE NEW_PRIVATE_BACKUP"
-  restore_test_command: "python -m pytest -q tests/test_state.py -k offline_backup_and_restore"
-  upgrade_command: ""
-  rollback_command: ""
+  runbook_paths:
+  - docs/OPERATIONS.md
+  health_command: ''
+  backup_command: python -m isoc_web.backup STOPPED_PRIVATE_STATE NEW_PRIVATE_BACKUP
+  restore_test_command: python -m pytest -q tests/test_state.py -k offline_backup_and_restore
+  upgrade_command: ''
+  rollback_command: ''
