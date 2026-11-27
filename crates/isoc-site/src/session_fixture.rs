@@ -294,3 +294,45 @@ async fn actual_https_form_otp_index_fetch_and_expiry() {
         Err(SiteError::LoginRequired)
     ));
 }
+
+#[tokio::test]
+async fn concurrent_document_reads_with_twenty_independent_fixture_sessions() {
+    let fixture = Fixture::start().await;
+    // Obtain the fixture session through its normal two-step login, not the live service.
+    let sessions = futures_util::future::join_all((0..20).map(|_| async {
+        let session = fixture.session(None);
+        let email = session.begin().await.unwrap();
+        let otp = session
+            .submit(
+                email,
+                BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            session
+                .submit(otp, BTreeMap::from([("code".into(), "123456".into())]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        session
+    }))
+    .await;
+    let started = std::time::Instant::now();
+    let results = futures_util::future::join_all(sessions.iter().map(|session| async {
+        let found = session.search("Azure vTAP").await.unwrap();
+        let reference = found.results.first().unwrap();
+        let document = session.fetch(&reference.url, 0, None).await.unwrap();
+        assert!(document.text.contains("Azure vTAP test fixture"));
+        assert_eq!(found.matched_topic_count, Some(1));
+    }))
+    .await;
+    assert_eq!(results.len(), 20);
+    eprintln!(
+        "20 synthetic authenticated search/fetch pairs completed in {:?}",
+        started.elapsed()
+    );
+    assert!(!fixture.session(None).probe().await.unwrap());
+}

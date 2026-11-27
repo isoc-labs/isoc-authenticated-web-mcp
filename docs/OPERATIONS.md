@@ -1,7 +1,7 @@
 # Rust service operations
 
 ## Current development acceptance
-Endpoint https://browser.isoc.ooo/mcp, host dev-atlas. Candidate c43f11f runs as transient isoc-web-rust-staging-20261128.service, initially a 24-hour debug build for owner testing. The release build of that revision and its CI passed. Two independent encrypted profiles were observed; preserve them. This is not a production service.
+Endpoint https://browser.isoc.ooo/mcp, host dev-atlas. Candidate c43f11f runs as enabled isoc-web-development.service (debug build for owner testing). Its 24-hour limit was removed on 2026-11-28 KST; Restart=on-failure. The existing state directory and HTTPS address were retained. Two profiles survived restart, and the real ChatGPT MCP authenticated search/fetch succeeded without another login. The release build of that revision and its CI passed. Two independent encrypted profiles were observed; preserve them. This is not a production service.
 
 ## Configuration and deployment
 The binary listens on loopback only. The dedicated Nginx vhost terminates verified public TLS; never expose the backend port. Exact Host, configured callback and site origin policy apply. Use a non-root service user and private state. Inactive persistent unit and environment examples are under deploy/. Nginx example is config/nginx-rust-staging.example.conf. Do not install or enable the persistent unit or change public ingress until the approved candidate and cutover are ready.
