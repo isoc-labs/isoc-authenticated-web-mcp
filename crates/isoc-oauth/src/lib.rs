@@ -207,7 +207,7 @@ mod http;
 mod provider;
 mod util;
 
-pub use http::router;
+pub use http::{EndedHook, router, router_with};
 pub use provider::Provider;
 
 impl std::fmt::Debug for dyn Clock {

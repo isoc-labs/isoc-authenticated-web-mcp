@@ -11,7 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use isoc_oauth::{Clock, Config, Provider, router};
+use isoc_oauth::{Clock, Config, EndedHook, Provider, router, router_with};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -511,4 +511,78 @@ async fn public_endpoints_are_rate_limited_and_recover() {
         .status,
         StatusCode::CREATED
     );
+}
+
+#[tokio::test]
+async fn revoking_a_connection_notifies_the_owner_of_website_sessions() {
+    let clock = Arc::new(TestClock(AtomicI64::new(1_800_000_000)));
+    let provider = Arc::new(Provider::open(None, Config::new(ISS, RES), clock.clone()).unwrap());
+    let ended = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = ended.clone();
+    let hook: EndedHook =
+        Arc::new(move |subject: &str| sink.lock().unwrap().push(subject.to_owned()));
+    let a = App {
+        app: router_with(provider.clone(), clock.clone(), hook),
+        provider,
+        clock,
+    };
+
+    let client = register(&a).await;
+    let (id, cookie) = start_consent(&a, &client).await;
+    let r = send(
+        &a,
+        form(
+            "/connect",
+            &format!("request={id}&decision=approve"),
+            &[("cookie", &cookie), ("origin", ISS)],
+        ),
+    )
+    .await;
+    let code = qp(&r.header("location"), "code").unwrap();
+    let body = format!(
+        "grant_type=authorization_code&client_id={client}&code={code}&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector%2Foauth%2FAAAAbbbb-1_2&code_verifier={VERIFIER}"
+    );
+    let t = send(&a, form("/token", &body, &[])).await;
+    let v: serde_json::Value = serde_json::from_str(&t.body).unwrap();
+    let refresh = v["refresh_token"].as_str().unwrap().to_owned();
+
+    // a token that does not exist ends nothing and notifies nobody
+    assert_eq!(
+        send(
+            &a,
+            form("/revoke", &format!("client_id={client}&token=nope"), &[])
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert!(ended.lock().unwrap().is_empty());
+
+    assert_eq!(
+        send(
+            &a,
+            form(
+                "/revoke",
+                &format!("client_id={client}&token={refresh}"),
+                &[]
+            )
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let seen = ended.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "exactly one connection ended");
+    assert!(!seen[0].is_empty());
+    // revoking again is harmless and does not notify twice
+    send(
+        &a,
+        form(
+            "/revoke",
+            &format!("client_id={client}&token={refresh}"),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(ended.lock().unwrap().len(), 1);
 }

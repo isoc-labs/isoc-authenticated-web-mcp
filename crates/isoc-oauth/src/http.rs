@@ -28,6 +28,7 @@ struct App {
     clock: Arc<dyn Clock>,
     authority: String,
     limiter: Mutex<HashMap<&'static str, (i64, u32)>>,
+    on_ended: EndedHook,
 }
 
 impl App {
@@ -53,8 +54,16 @@ impl App {
     }
 }
 
+/// Called with the connection subject when a connection ends, so its website sessions can be deleted.
+pub type EndedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Build the router for all OAuth endpoints.
 pub fn router(provider: Arc<Provider>, clock: Arc<dyn Clock>) -> Router {
+    router_with(provider, clock, Arc::new(|_: &str| {}))
+}
+
+/// Build the router; `on_ended` runs (to completion) before a revocation is acknowledged.
+pub fn router_with(provider: Arc<Provider>, clock: Arc<dyn Clock>, on_ended: EndedHook) -> Router {
     let issuer = provider.config().issuer.clone();
     let authority = issuer
         .split_once("://")
@@ -66,6 +75,7 @@ pub fn router(provider: Arc<Provider>, clock: Arc<dyn Clock>) -> Router {
         clock,
         authority,
         limiter: Mutex::new(HashMap::new()),
+        on_ended,
     });
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(as_metadata))
@@ -663,7 +673,16 @@ async fn revoke(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) ->
         return oauth_error(&OAuthError::InvalidRequest("missing parameter"));
     };
     match blocking(&app, move |pr| pr.revoke(&client_id, &token)).await {
-        Ok(_) => {
+        Ok(ended) => {
+            if let Some(subject) = ended {
+                let hook = app.on_ended.clone();
+                if tokio::task::spawn_blocking(move || hook(&subject))
+                    .await
+                    .is_err()
+                {
+                    return oauth_error(&OAuthError::Internal);
+                }
+            }
             let mut r = StatusCode::OK.into_response();
             no_store(&mut r);
             r
