@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, urljoin, urlencode
 from playwright.async_api import async_playwright
 from .state import State
+from .http_engine import HttpEngine, NeedsBrowser
 
 
 class LocalFixturePolicy:
@@ -52,6 +53,7 @@ class BrowserService:
         self.state = state
         self.policy = LocalFixturePolicy(origin)
         self.origin = origin
+        self.http = HttpEngine(self.policy)
         self.chromium = chromium
         self.base = base
         self.pw = None
@@ -170,6 +172,14 @@ class BrowserService:
             storage=self.state.load(subject,self.origin)
             if storage is None:
                 return {"status":"login_required"}
+            try:
+                result,updated=await self.http.query(storage,mode,url,query)
+            except NeedsBrowser as exc:
+                if exc.storage is not None:
+                    storage=exc.storage
+            else:
+                self.state.save(subject,self.origin,updated)
+                return result
             ctx=await self.context(storage)
             try:
                 page=await ctx.new_page()
@@ -178,7 +188,7 @@ class BrowserService:
                     return {"status":"login_required"}
                 if mode=="status":
                     self.state.save(subject,self.origin,await ctx.storage_state(indexed_db=True))
-                    return {"status":"authenticated"}
+                    return {"status":"authenticated","engine":"browser"}
                 target=url if mode=="fetch" else self.origin+"/search?"+urlencode({"q":query})
                 await page.goto(self.policy.check(target),wait_until="domcontentloaded")
                 self.policy.check(page.url)
@@ -186,7 +196,7 @@ class BrowserService:
                     return {"status":"login_required"}
                 self.state.save(subject,self.origin,await ctx.storage_state(indexed_db=True))
                 if mode=="fetch":
-                    return {"status":"ok","url":page.url,"title":await page.title(),"text":(await page.locator("main").inner_text())[:20000],"untrusted_content":True}
+                    return {"status":"ok","engine":"browser","url":page.url,"title":await page.title(),"text":(await page.locator("main").inner_text())[:20000],"untrusted_content":True}
                 links=[]
                 for a in await page.locator("main a[href]").all():
                     try:
@@ -196,7 +206,7 @@ class BrowserService:
                     links.append({"url":href,"title":(await a.inner_text())[:300]})
                     if len(links)>=20:
                         break
-                return {"status":"ok","results":links,"untrusted_content":True}
+                return {"status":"ok","engine":"browser","results":links,"untrusted_content":True}
             finally:
                 await ctx.close()
 

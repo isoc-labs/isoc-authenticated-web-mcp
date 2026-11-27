@@ -30,8 +30,8 @@ scenarios:
     domains: [core]
     triggers: [affected, pr, preflight, release]
     platforms: [linux, github-actions]
-    command: "python -m pytest -q tests/test_state.py tests/test_handoff.py"
-    invariants: ["identity isolation, encrypted profiles, local URL boundary, grant expiry, offline backup and restore"]
+    command: "python -m pytest -q tests/test_state.py tests/test_handoff.py tests/test_http_engine.py"
+    invariants: ["identity isolation, encrypted profiles, local URL boundary, grant expiry, offline backup and restore, scoped cookie transfer and HTML extraction"]
     release_gate: true
   - id: ISOC-CORE-INTEGRATION-001
     cost: medium
@@ -45,7 +45,7 @@ scenarios:
     triggers: [affected, pr, preflight, release]
     platforms: [linux, github-actions]
     command: "bash scripts/test.sh tests/test_e2e.py"
-    invariants: ["independent MCP clients, human login view, one-use grant, search and fetch, restart recovery, logout, cross-user isolation"]
+    invariants: ["independent MCP clients, human login view, one-use grant, search and fetch, restart recovery, logout, cross-user isolation, HTTP first, cookie updates, redirect rejection, browser fallback"]
     release_gate: true
   - id: ADOPTED-STATIC-001
     cost: cheap

@@ -38,6 +38,22 @@ class Fixture(BaseHTTPRequestHandler):
         user=self.tokens.get(token)
         if not user or path=='/login':
             self.html('''<title>Fixture login</title><form method="post" action="/login"><label for="u">User</label><input style="position:absolute;left:60px;top:40px;width:250px;height:35px" name="u" id="u"><label for="p">Password</label><input style="position:absolute;left:60px;top:100px;width:250px;height:35px" type="password" name="p" id="p"><button style="position:absolute;left:60px;top:160px;width:130px;height:35px">Sign in</button></form>''');return
+        if path=='/dynamic':
+            self.html(f'<title>Dynamic docs</title><script>document.addEventListener("DOMContentLoaded",()=>{{let main=document.createElement("main");main.dataset.authenticated="";main.textContent="dynamic content for {user}";document.body.append(main)}})</script><body></body>');return
+        if path=='/dynamic-rotate':
+            present='fresh=from-http' in self.headers.get('Cookie','')
+            value='rotation preserved' if present else 'missing rotation'
+            self.html(f'<title>Dynamic rotation</title><script>document.addEventListener("DOMContentLoaded",()=>{{let main=document.createElement("main");main.dataset.authenticated="";main.textContent="{value}";document.body.append(main)}})</script><body></body>',headers=[('Set-Cookie','fresh=from-http; Path=/; HttpOnly; Max-Age=3600; SameSite=Strict')]);return
+        if path=='/redirect-out':
+            self.html('',302,[('Location','http://127.0.0.1:1/')]);return
+        if path=='/expired':
+            self.html('expired',401);return
+        if path=='/redirect-doc':
+            self.html('',302,[('Location','/document')]);return
+        if path=='/rotate':
+            self.html(f'<main data-authenticated>rotated {user}</main>',headers=[('Set-Cookie','aux=updated; Path=/; HttpOnly; Max-Age=3600; SameSite=Strict')]);return
+        if path=='/check-rotation':
+            self.html(f'<main data-authenticated>rotation={"aux=updated" in self.headers.get("Cookie","")}</main>');return
         if path=='/search':
             q=parse_qs(urlsplit(self.path).query).get('q',[''])[0]
             result=f'<a href="/document">{user} network document</a>' if q=='network' else ''
@@ -122,9 +138,23 @@ def test_real_remote_mcp_login_search_restart_and_isolation(tmp_path):
                 for c,u in [(a,'alice'),(b,'bob')]:
                     assert (await call(c,'auth_status',website=origin))['status']=='authenticated'
                     sr=await call(c,'search',website=origin,query='network')
+                    assert sr['engine']=='http'
                     assert sr['results']==[{'url':origin+'/document','title':u+' network document'}]
-                    assert (await call(c,'fetch',url=origin+'/document'))['text']=='private network content for '+u
+                    doc=await call(c,'fetch',url=origin+'/document')
+                    assert doc['engine']=='http' and doc['text']=='private network content for '+u
                 assert (await a.call_tool('fetch',{'url':'http://127.0.0.1:1/'})).isError
+                assert (await a.call_tool('fetch',{'url':origin+'/redirect-out'})).isError
+                redirected=await call(a,'fetch',url=origin+'/redirect-doc')
+                assert redirected['engine']=='http' and redirected['url']==origin+'/document'
+                assert (await call(a,'fetch',url=origin+'/expired'))['status']=='login_required'
+                assert (await call(a,'fetch',url=origin+'/rotate'))['engine']=='http'
+                assert (await call(a,'fetch',url=origin+'/check-rotation'))['text']=='rotation=True'
+                assert (await call(b,'fetch',url=origin+'/check-rotation'))['text']=='rotation=False'
+                dynamic=await call(a,'fetch',url=origin+'/dynamic')
+                assert dynamic['engine']=='browser' and dynamic['text']=='dynamic content for alice'
+                dynamic_rotation=await call(a,'fetch',url=origin+'/dynamic-rotate')
+                assert dynamic_rotation['engine']=='browser' and dynamic_rotation['text']=='rotation preserved'
+
         async with server(root,origin) as base:
             async with client(base,ta) as a,client(base,tb) as b:
                 assert (await call(a,'fetch',url=origin+'/document'))['text'].endswith('alice')

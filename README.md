@@ -4,7 +4,7 @@ Self-hosted AI access to web documentation under each user's own authorized sess
 
 ## Development status
 
-0.1.0.dev0: **local synthetic fixture only**, not an Internet-facing service. Uses official MCP SDK Streamable HTTP and Playwright, with encrypted subject-bound profiles and a sandboxed, separate Chromium process for every browser operation. The prototype intentionally rejects external websites. No real OAuth server or actual external AI client certification yet. Do not expose through a proxy or use real website passwords in this build.
+0.1.0.dev0: **local synthetic fixture only**, not an Internet-facing service. Uses official MCP SDK Streamable HTTP and Playwright, with encrypted subject-bound profiles, HTTP-first authenticated search/fetch for the local fixture, and a separate sandboxed Chromium process for human login and browser fallback. The prototype intentionally rejects external websites. No real OAuth server or actual external AI client certification yet. Do not expose through a proxy or use real website passwords in this build.
 
 Tools: `authenticate(website)`, `auth_status(website)`, `search(website, query)`, `fetch(url)`, `logout(website)`. Search returns source URLs and titles; fetch returns text and provenance. Logout deletes local state, not the upstream site's server-side session. Credentials belong in the human-operated login view, not MCP arguments.
 
