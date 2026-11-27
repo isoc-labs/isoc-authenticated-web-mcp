@@ -1,0 +1,12 @@
+name: Actions diagnostic
+on:
+  push:
+    branches:
+      - diagnostic/actions-smoke-20261127
+permissions: {}
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "GitHub hosted runner is available"
