@@ -32,7 +32,7 @@ scenarios:
     domains: [core]
     triggers: [affected, pr, preflight, release]
     platforms: [linux, github-actions]
-    command: "python -m pytest -q tests/test_state.py tests/test_handoff.py tests/test_http_engine.py tests/test_public_http.py tests/test_oauth.py tests/test_trial_app.py tests/test_madcap.py"
+    command: "python -m pytest -q tests/test_state.py tests/test_handoff.py tests/test_http_engine.py tests/test_public_http.py tests/test_oauth.py tests/test_trial_app.py tests/test_madcap.py tests/test_google_realm.py"
     invariants: ["identity isolation, encrypted profiles, local URL boundary, grant expiry, offline backup and restore, scoped cookie transfer and HTML extraction"]
     release_gate: true
   - id: ISOC-CORE-INTEGRATION-001
