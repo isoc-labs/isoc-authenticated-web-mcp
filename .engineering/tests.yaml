@@ -34,7 +34,7 @@ scenarios:
     invariants: ["identity isolation, encrypted profiles, local URL boundary, grant expiry, offline backup and restore"]
     release_gate: true
   - id: ISOC-CORE-INTEGRATION-001
-    cost: moderate
+    cost: medium
     estimated_seconds: 30
     timeout_seconds: 180
     agent_default: true
