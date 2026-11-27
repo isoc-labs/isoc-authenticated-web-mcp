@@ -1,0 +1,25 @@
+[Unit]
+Description=ISOC Authenticated Web MCP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aella
+Group=aella
+EnvironmentFile=/etc/isoc-web/service.env
+ExecStart=/opt/isoc-web/current/isoc-server
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=90s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/isoc-web
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

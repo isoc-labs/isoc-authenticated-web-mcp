@@ -10,8 +10,8 @@ engineering_system:
   merge_gate_status: unknown
 project:
   name: isoc-authenticated-web-mcp
-  type: python-service
-  maturity: experimental
+  type: rust-service
+  maturity: development
   user_facing: true
   primary_user_surface: mixed
 domains:
@@ -27,8 +27,8 @@ operations:
   persistent_state: true
   runbook_paths:
   - docs/OPERATIONS.md
-  health_command: ''
-  backup_command: python -m isoc_web.backup STOPPED_PRIVATE_STATE NEW_PRIVATE_BACKUP
-  restore_test_command: python -m pytest -q tests/test_state.py -k offline_backup_and_restore
+  health_command: curl --fail --silent https://browser.isoc.ooo/health
+  backup_command: ''
+  restore_test_command: ''
   upgrade_command: ''
   rollback_command: ''

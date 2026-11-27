@@ -42,4 +42,4 @@ Human submits site authentication details only through the dedicated handoff pag
 - Functional tests, CI, and real-user acceptance distinguished; no release claim before applicable gates. Public deployment requires separate approval.
 
 ## Current status
-Rust migration is in progress. Existing Python real-site evidence is reference only, not Rust acceptance. Public MCP remains closed until qualified.
+Rust HTTP-only development candidate c43f11f has passed the actual ChatGPT and Claude core workflow. Final acceptance, stabilization, legacy retirement and separately approved production transition remain pending.

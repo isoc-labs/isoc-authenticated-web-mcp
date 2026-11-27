@@ -28,10 +28,8 @@ paths:
     domains: [core]
   "scripts/probe_stellar.py":
     domains: [core]
-  "scripts/probe_keycloak.py":
-    domains: [core]
-  "scripts/prepare_keycloak_poc.py":
-    domains: [core]
+  "deploy/**":
+    domains: [rust]
   "docs/**":
     domains: [core, rust]
   "config/**":
