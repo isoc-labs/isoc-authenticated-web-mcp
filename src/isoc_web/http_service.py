@@ -16,6 +16,7 @@ class Login:
     session:SiteSession
     form:tuple
     expires:float
+    grant_digest:str
 
 
 LOGIN_SESSION_SECONDS=900
@@ -87,10 +88,18 @@ class HttpService:
             session=self.factory(self.sites[origin]);keep=False
             try:
                 form=await session.begin();access=secrets.token_urlsafe(32)
-                self.logins[State.digest(access)]=Login(subject,origin,session,form,time.monotonic()+LOGIN_SESSION_SECONDS);keep=True
+                self.logins[State.digest(access)]=Login(subject,origin,session,form,time.monotonic()+LOGIN_SESSION_SECONDS,key);keep=True
                 return access
             finally:
                 if not keep:await session.close()
+
+    async def resume_grant(self,grant,access):
+        """A consumed grant may resume only with its original live session cookie."""
+        await self.reap()
+        h=self.logins.get(State.digest(access))
+        if h is None or h.expires<=time.monotonic() or not secrets.compare_digest(h.grant_digest,State.digest(grant)):
+            return False
+        return True
 
     @staticmethod
     def view(h):

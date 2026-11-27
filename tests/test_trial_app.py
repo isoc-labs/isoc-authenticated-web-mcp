@@ -19,9 +19,16 @@ def test_single_login_trial_no_mcp_and_grant_bound_to_user(tmp_path):
                 assert (await post('/handoff/redeem',grant,{},'https://evil.example.com')).status_code==403
                 r=await post('/handoff/redeem',grant,{});assert r.status_code==200;assert 'access' not in r.json();token='unused'
                 assert all(x in r.headers['set-cookie'] for x in ('HttpOnly','Secure','SameSite=strict','__Host-isoc-login'))
-                assert (await post('/handoff/redeem',grant,{})).status_code==403
+                assert (await post('/handoff/redeem',grant,{})).status_code==200
+                # Same grant without its matching cookie remains unusable.
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=('127.0.0.1',1234)),base_url=base) as foreign:
+                    assert (await foreign.post('/handoff/redeem',headers={'Origin':base,'Authorization':'Bearer '+grant},json={})).status_code==403
                 assert (await post('/handoff/action',token,{'action':'view'})).json()['fields'][0]['name']=='email'
                 assert (await post('/handoff/action',token,{'action':'submit','values':{'email':'alice@example.com'}})).json()['fields'][0]['name']=='code'
+                # The in-app browser may restore the original URL with its fragment.
+                assert (await post('/handoff/redeem',grant,{})).status_code==200
+                assert (await post('/handoff/redeem','different-invalid-grant',{})).status_code==403
+                assert (await post('/handoff/action',token,{'action':'view'})).json()['fields'][0]['name']=='code'
                 # A fresh HTTP client with only the protected cookie can resume.
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=('127.0.0.1',1234)),base_url=base,cookies=h.cookies) as resumed:
                     assert (await resumed.post('/handoff/action',headers={'Origin':base},json={'action':'view'})).json()['fields'][0]['name']=='code'
