@@ -15,6 +15,9 @@ use std::{
 /// At most this many distinct connections may have active operations.
 pub const ACTIVE_LIMIT: usize = 20;
 const MAX_GRANTS: usize = 40;
+const MAX_WAITING_PER_SUBJECT: usize = 4;
+const MAX_WAITING: usize = 80;
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
 const MAX_LOGINS: usize = 20;
 const GRANT_TTL: i64 = 300;
 const LOGIN_TTL: i64 = 900;
@@ -75,8 +78,26 @@ fn token(s: &str) -> bool {
 #[derive(Default)]
 struct Admission {
     active: BTreeSet<Pair>,
+    waiting: BTreeMap<String, usize>,
 }
 impl Admission {
+    fn wait(&mut self, subject: &str) -> Result<(), Error> {
+        if self.waiting.values().sum::<usize>() >= MAX_WAITING
+            || self.waiting.get(subject).copied().unwrap_or(0) >= MAX_WAITING_PER_SUBJECT
+        {
+            return Err(Error::Busy);
+        }
+        *self.waiting.entry(subject.to_owned()).or_default() += 1;
+        Ok(())
+    }
+    fn un_wait(&mut self, subject: &str) {
+        if let Some(count) = self.waiting.get_mut(subject) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.waiting.remove(subject);
+            }
+        }
+    }
     fn acquire(&mut self, key: &Pair) -> Result<(), Error> {
         if self.active.contains(key) {
             return Err(Error::Busy);
@@ -103,6 +124,18 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.service.state.lock() {
             state.admission.active.remove(&self.key);
+        }
+        self.service.changed.notify_waiters();
+    }
+}
+struct Waiting<'a> {
+    service: &'a Service,
+    subject: String,
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.service.state.lock() {
+            state.admission.un_wait(&self.subject);
         }
     }
 }
@@ -148,6 +181,7 @@ pub struct Service {
     base: String,
     sites: BTreeMap<String, Site>,
     state: Mutex<State>,
+    changed: tokio::sync::Notify,
 }
 impl Service {
     /// Start with explicitly configured sites and one persistent encrypted profile store.
@@ -180,6 +214,7 @@ impl Service {
             base,
             sites: configured,
             state: Mutex::new(State::default()),
+            changed: tokio::sync::Notify::new(),
         })
     }
     fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
@@ -216,6 +251,34 @@ impl Service {
             service: self,
             key: key.clone(),
         })
+    }
+    // Serialize cookie-rotating operations for a site; a bounded queue absorbs AI fan-out
+    // without lost cookie updates or returning busy for ordinary concurrent document reads.
+    async fn read_operation(&self, key: &Pair) -> Result<Guard<'_>, Error> {
+        match self.operation(key) {
+            Ok(guard) => return Ok(guard),
+            Err(Error::Busy) => {}
+            Err(error) => return Err(error),
+        }
+        self.lock()?.admission.wait(&key.0)?;
+        let _waiting = Waiting {
+            service: self,
+            subject: key.0.clone(),
+        };
+        tokio::time::timeout(READ_WAIT, async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self.operation(key) {
+                    Ok(guard) => return Ok(guard),
+                    Err(Error::Busy) => notified.await,
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Busy)?
     }
     fn prune(state: &mut State, now: i64) {
         state.grants.retain(|_, g| g.expires > now);
@@ -394,7 +457,7 @@ impl Service {
     }
     async fn query(&self, subject: &str, origin: &str, mode: Query<'_>) -> Result<Value, Error> {
         let pair = (subject.to_owned(), origin.to_owned());
-        let _guard = self.operation(&pair)?;
+        let _guard = self.read_operation(&pair).await?;
         let Some(profile) = self
             .profiles
             .load(subject, origin)
@@ -474,6 +537,7 @@ impl Service {
     }
     /// Revocation hook; in-flight operations recheck live connection before publishing/saving.
     pub fn ended(&self, subject: &str) -> Result<(), Error> {
+        self.changed.notify_waiters();
         let mut state = self.lock()?;
         state.grants.retain(|_, g| g.pair.0 != subject);
         state.logins.retain(|_, l| l.pair.0 != subject);
@@ -531,7 +595,25 @@ mod tests {
         a.acquire(&("20".to_owned(), "site-a".to_owned())).unwrap();
     }
     #[test]
-    fn isolated_grants_and_cleanup_after_revocation() {
+    fn waiting_capacity_and_release() {
+        let mut a = Admission::default();
+        for _ in 0..MAX_WAITING_PER_SUBJECT {
+            a.wait("a").unwrap();
+        }
+        assert!(matches!(a.wait("a"), Err(Error::Busy)));
+        for _ in 0..MAX_WAITING_PER_SUBJECT {
+            a.un_wait("a");
+        }
+        assert!(a.waiting.is_empty());
+        for n in 0..20 {
+            for _ in 0..4 {
+                a.wait(&n.to_string()).unwrap();
+            }
+        }
+        assert!(matches!(a.wait("overflow"), Err(Error::Busy)));
+    }
+    #[tokio::test]
+    async fn isolated_grants_and_cleanup_after_revocation() {
         use isoc_oauth::{AuthorizeRequest, CodeExchange, Config, SystemClock};
         use isoc_store::StoreKey;
         let clock = Arc::new(SystemClock);
@@ -612,6 +694,23 @@ mod tests {
                 .is_some()
         );
         assert_eq!(svc.lock().unwrap().grants.len(), 2);
+        let key = (a.clone(), origin.clone());
+        let held = svc.operation(&key).unwrap();
+        let request = svc.read_operation(&key);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), request.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(svc.lock().unwrap().admission.waiting.get(&a), Some(&1));
+        drop(held);
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), request.as_mut())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(resumed);
+        assert!(svc.lock().unwrap().admission.waiting.is_empty());
         provider
             .revoke(&client.client_id, &ta.refresh_token)
             .unwrap();
