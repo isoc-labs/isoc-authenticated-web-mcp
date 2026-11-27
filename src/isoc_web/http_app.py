@@ -95,9 +95,9 @@ def create_http_app(root,sites,base,session_factory=SiteSession,oauth=None,stagi
         if not query.strip() or len(query)>512:raise ValueError('invalid query')
         return await safe(svc.query(subject(),svc.site(website),'search',query=query))
     @mcp.tool()
-    async def fetch(url:str)->dict:
-        """Read an authorized document from a configured site."""
-        return await safe(svc.query(subject(),svc.site_for_url(url),'fetch',url=url))
+    async def fetch(url:str,offset:int=0,revision:str|None=None)->dict:
+        """Read an authorized document. When next_offset is not null, call again with that offset and the returned revision. If document_changed, restart without revision."""
+        return await safe(svc.query(subject(),svc.site_for_url(url),'fetch',url=url,offset=offset,revision=revision))
     @mcp.tool()
     async def logout(website:str)->dict:
         """Delete your own local website authentication state."""

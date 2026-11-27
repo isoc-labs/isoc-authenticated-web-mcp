@@ -1,5 +1,6 @@
 """Configured same-origin HTML form authentication and document reads."""
 import asyncio
+import hashlib
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import urljoin,urlsplit,urlencode
@@ -171,14 +172,24 @@ class SiteSession:
         if page is None:raise ValueError('site denied login')
         return self.login_form(page,url)
 
-    async def fetch(self,url):
+    async def fetch(self,url,offset=0,revision=None):
+        if type(offset)!=int or not 0<=offset<=MAX_BODY:raise ValueError("invalid document offset")
+        if offset and (not isinstance(revision,str) or len(revision)!=64):raise ValueError("continuation requires document revision")
         if not self.site.is_doc(url):raise NetworkPolicyError('document path required')
         if not await self.probe():return {'status':'login_required'}
         page,actual=await self.request(url)
         if page is None or self.site.is_auth(actual) or self.login_detected(page,actual):return {'status':'login_required'}
         if not self.site.is_doc(actual):raise NetworkPolicyError('document path required')
-        if not page.content.strip():return {'status':'unsupported_rendering','message':'This document requires rendering; external browser fallback is not enabled.'}
-        return {'status':'ok','engine':'http','url':actual,'title':page.heading,'text':page.content[:20000],'truncated':len(page.content)>20000,'untrusted_content':True}
+        content=page.content
+        if not content.strip():return {'status':'unsupported_rendering','message':'This document requires rendering; external browser fallback is not enabled.'}
+        current=hashlib.sha256(content.encode('utf-8')).hexdigest()
+        if revision is not None and revision!=current:
+            return {'status':'document_changed','message':'Document changed; restart at offset zero without a revision.'}
+        if offset>len(content):raise ValueError('document offset beyond end')
+        end=min(offset+20000,len(content))
+        return {'status':'ok','engine':'http','url':actual,'title':page.heading,'text':content[offset:end],
+                'offset':offset,'next_offset':end if end<len(content) else None,
+                'total_characters':len(content),'revision':current,'truncated':end<len(content),'untrusted_content':True}
 
     async def search(self,query):
         if not await self.probe():return {'status':'login_required'}

@@ -65,7 +65,11 @@ def test_http_mcp_real_ui_two_users_and_restart(tmp_path):
                         lc=(await call(ca,'authenticate',website=b.origin))['login_url'];await login_ui(page,lc,'alice@example.com')
                     finally:await browser.close()
                 assert (await call(ca,'search',website=a.origin,query='network'))['results'][0]['title']=='Network alice'
-                assert (await call(cb,'fetch',url=a.origin+'/docs/network.htm'))['text'].endswith('bob at docs.example.com')
+                doc=await call(cb,'fetch',url=a.origin+'/docs/network.htm')
+                assert doc['text'].endswith('bob at docs.example.com')
+                assert doc['offset']==0 and doc['next_offset'] is None and doc['total_characters']==len(doc['text'])
+                assert (await call(cb,'fetch',url=a.origin+'/docs/network.htm',offset=1,revision=doc['revision']))['text']==doc['text'][1:]
+                assert (await call(cb,'fetch',url=a.origin+'/docs/network.htm',offset=1))['status']=='error'
                 assert (await call(ca,'search',website=b.origin,query='network'))['status']=='partial_search'
                 assert (await call(ca,'fetch',url=a.origin+'/docs/redirect'))['status']=='error'
                 assert (await call(ca,'fetch',url=a.origin+'/docs/logout-redirect'))['status']=='error'
@@ -73,7 +77,11 @@ def test_http_mcp_real_ui_two_users_and_restart(tmp_path):
         async with serve(root,[a,b],f.session) as base:
             async with client(base,ta) as ca,client(base,tb) as cb:
                 assert (await call(ca,'fetch',url=a.origin+'/docs/network.htm'))['text'].endswith('alice at docs.example.com')
-                assert (await call(cb,'fetch',url=a.origin+'/docs/network.htm'))['text'].endswith('bob at docs.example.com')
+                doc=await call(cb,'fetch',url=a.origin+'/docs/network.htm')
+                assert doc['text'].endswith('bob at docs.example.com')
+                assert doc['offset']==0 and doc['next_offset'] is None and doc['total_characters']==len(doc['text'])
+                assert (await call(cb,'fetch',url=a.origin+'/docs/network.htm',offset=1,revision=doc['revision']))['text']==doc['text'][1:]
+                assert (await call(cb,'fetch',url=a.origin+'/docs/network.htm',offset=1))['status']=='error'
                 assert (await call(ca,'logout',website=a.origin))['status']=='logged_out'
                 assert (await call(ca,'auth_status',website=a.origin))['status']=='login_required'
                 assert (await call(ca,'auth_status',website=b.origin))['status']=='authenticated'

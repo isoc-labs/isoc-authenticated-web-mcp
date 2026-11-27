@@ -126,7 +126,7 @@ class HttpService:
                 # Never retry a password/OTP submission automatically or keep a stale CSRF form.
                 self.logins.pop(key,None);await h.session.close();raise
 
-    async def query(self,subject,origin,mode,url=None,query=None):
+    async def query(self,subject,origin,mode,url=None,query=None,offset=0,revision=None):
         self.site(origin)
         async with self.operation(subject,origin):
             storage=self.state.load(subject,origin)
@@ -135,7 +135,7 @@ class HttpService:
             session=self.factory(self.sites[origin],storage)
             try:
                 if mode=='status':result={'status':'authenticated' if await session.probe() else 'login_required','engine':'http'}
-                elif mode=='fetch':result=await session.fetch(url)
+                elif mode=='fetch':result=await session.fetch(url,offset=offset,revision=revision)
                 else:
                     async with asyncio.timeout(30):result=await session.search(query)
                 if result['status']=='login_required':self.state.delete(subject,origin)

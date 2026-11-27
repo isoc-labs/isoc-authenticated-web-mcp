@@ -98,3 +98,31 @@ def test_basic_active_limit_and_cleanup(tmp_path):
             release.set();await asyncio.gather(*tasks);assert not svc.active and not svc.pending
         finally:release.set();await asyncio.gather(*tasks,return_exceptions=True);await svc.close()
     asyncio.run(run())
+
+
+def test_long_document_pagination_and_revision():
+    async def run():
+        site=make_site('docs.example.com')
+        body='A'*19999+'한'+'B'*20000+'끝'
+        changed=False
+        def handler(r):
+            text='Private docs' if r.url.path=='/docs/home.htm' else body+('updated' if changed else '')
+            return httpx.Response(200,headers={'content-type':'text/html'},text=text)
+        s=SiteSession(site,transport=httpx.MockTransport(handler))
+        try:
+            url=site.origin+'/docs/long.htm'
+            a=await s.fetch(url)
+            assert a['next_offset']==20000 and a['text'].endswith('한')
+            b=await s.fetch(url,a['next_offset'],a['revision'])
+            c=await s.fetch(url,b['next_offset'],b['revision'])
+            assert a['text']+b['text']+c['text']==body
+            assert c['next_offset'] is None and not c['truncated']
+            assert c['total_characters']==len(body)
+            with pytest.raises(ValueError):await s.fetch(url,20000)
+            with pytest.raises(ValueError):await s.fetch(url,-1)
+            with pytest.raises(ValueError):await s.fetch(url,len(body)+1,a['revision'])
+            changed=True
+            assert (await s.fetch(url,a['next_offset'],a['revision']))['status']=='document_changed'
+            assert (await s.fetch(url))['revision']!=a['revision']
+        finally:await s.close()
+    asyncio.run(run())
