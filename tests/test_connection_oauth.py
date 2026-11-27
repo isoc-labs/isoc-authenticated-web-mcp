@@ -38,6 +38,9 @@ from test_e2e import call
 from test_public_http import Fixture, make_site
 
 CHROME = os.environ.get('ISOC_TEST_CHROMIUM')
+# Mock-site browser tests may run without the Chromium sandbox only in the isolated, one-shot
+# GitHub Actions environment (scripts/test.sh sets the opt-out there). Never honoured elsewhere.
+SANDBOX = not (os.environ.get('ISOC_TEST_NO_SANDBOX') == '1' and os.environ.get('GITHUB_ACTIONS') == 'true')
 BASE = 'https://browser.example.com'
 RESOURCE = BASE + '/mcp'
 SITE_HOST = 'docs.example.com'
@@ -780,7 +783,7 @@ def test_real_chromium_consent_screen_approve_deny_and_browser_binding(tmp_path)
             async with serve_tls(app, certfile, keyfile) as port:
                 async with async_playwright() as pw:
                     browser = await pw.chromium.launch(
-                        executable_path=CHROME, headless=True, chromium_sandbox=True,
+                        executable_path=CHROME, headless=True, chromium_sandbox=SANDBOX,
                         args=[f'--host-resolver-rules=MAP browser.example.com 127.0.0.1:{port}',
                               '--ignore-certificate-errors-spki-list=' + spki])
                     try:

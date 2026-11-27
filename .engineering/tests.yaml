@@ -1,6 +1,6 @@
 version: 1
 
-setup_command: "python -m pip install -r requirements.lock && python -m pip install --no-deps -e . && python -m playwright install --with-deps chromium && rustup toolchain install 1.100.0 --profile minimal -c rustfmt -c clippy"
+setup_command: "python -m pip install -r requirements.lock && python -m pip install --no-deps -e . && python -m playwright install --with-deps chromium"
 
 paths:
   "src/**":
@@ -14,22 +14,40 @@ paths:
     domains: [core]
   "requirements.lock":
     domains: [core]
-  "scripts/**":
+  "scripts/test.sh":
+    domains: [core]
+  "scripts/run-http-staging.sh":
+    domains: [core]
+  "scripts/create-dev-tls.sh":
+    domains: [core]
+  "scripts/run-http-dev.sh":
+    domains: [core]
+  "scripts/probe_stellar.py":
+    domains: [core]
+  "scripts/probe_keycloak.py":
+    domains: [core]
+  "scripts/prepare_keycloak_poc.py":
     domains: [core]
   "docs/**":
-    domains: [core]
+    domains: [core, rust]
   "config/**":
     domains: [core]
+  ".gitignore":
+    domains: [core, rust]
   "crates/**":
-    domains: [core]
+    domains: [rust]
   "Cargo.toml":
-    domains: [core]
+    domains: [rust]
   "Cargo.lock":
-    domains: [core]
+    domains: [rust]
   "deny.toml":
-    domains: [core]
+    domains: [rust]
   "rust-toolchain.toml":
-    domains: [core]
+    domains: [rust]
+  "scripts/ci/rust-*.sh":
+    domains: [rust]
+  ".github/workflows/rust.yml":
+    domains: [rust]
 scenarios:
   - id: ISOC-CORE-UNIT-001
     cost: cheap
@@ -81,29 +99,29 @@ scenarios:
     release_gate: true
   - id: ISOC-RUST-UNIT-001
     cost: medium
-    estimated_seconds: 120
-    timeout_seconds: 900
+    estimated_seconds: 180
+    timeout_seconds: 1800
     agent_default: true
     scope: unit
-    name: Rust core engine format, lint and tests
+    name: Rust core engine format, lint, tests and release build
     level: unit
-    domains: [core]
-    triggers: [affected, pr, preflight, release]
+    domains: [rust]
+    triggers: [preflight, release]
     platforms: [linux, github-actions]
-    command: "bash -lc 'cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked'"
-    invariants: ["exact-origin URL policy, public-address classification and DNS-pinned HTTPS client behave as specified; no unwrap, panic or unsafe in the core"]
+    command: "bash scripts/ci/rust-quality.sh"
+    invariants: ["exact-origin URL policy, public-address classification, DNS-pinned HTTPS client and encrypted session store behave as specified; no unwrap, panic, indexing or unsafe in the core. On pull requests this runs in the native Rust workflow (.github/workflows/rust.yml), independent of the Python scenarios."]
     release_gate: true
   - id: ISOC-RUST-SUPPLY-001
     cost: medium
-    estimated_seconds: 600
-    timeout_seconds: 1800
+    estimated_seconds: 120
+    timeout_seconds: 1200
     agent_default: false
     scope: static
     name: Rust dependency advisories, licences, bans and sources
     level: static
-    domains: [core]
-    triggers: [pr, release]
+    domains: [rust]
+    triggers: [preflight, release]
     platforms: [linux, github-actions]
-    command: "bash -lc 'cargo install --locked cargo-audit cargo-deny && cargo deny check && cargo audit'"
-    invariants: ["no known vulnerable or yanked dependency, only allowed licences and registries"]
+    command: "bash scripts/ci/rust-supply-chain.sh"
+    invariants: ["no known vulnerable or yanked dependency, only allowed licences and registries; tool binaries are pinned and hash-verified. On pull requests this runs in the native Rust workflow."]
     release_gate: true

@@ -16,6 +16,9 @@ from isoc_web.app import create_app
 from isoc_web.state import State
 
 CHROME=os.environ.get('ISOC_TEST_CHROMIUM')
+# Mock-site browser tests may run without the Chromium sandbox only in the isolated, one-shot
+# GitHub Actions environment (scripts/test.sh sets the opt-out there). Never honoured elsewhere.
+SANDBOX = not (os.environ.get('ISOC_TEST_NO_SANDBOX') == '1' and os.environ.get('GITHUB_ACTIONS') == 'true')
 
 class Fixture(BaseHTTPRequestHandler):
     tokens={secrets.token_hex(16):'alice',secrets.token_hex(16):'bob'}
@@ -125,7 +128,7 @@ def test_real_remote_mcp_login_search_restart_and_isolation(tmp_path):
                 link=(await call(a,'authenticate',website=origin))['login_url']
                 linkb=(await call(b,'authenticate',website=origin))['login_url']
                 async with async_playwright() as pw:
-                    browser=await pw.chromium.launch(executable_path=CHROME,headless=True,chromium_sandbox=True)
+                    browser=await pw.chromium.launch(executable_path=CHROME,headless=True,chromium_sandbox=SANDBOX)
                     try:
                         page=await browser.new_page(viewport={'width':1280,'height':1100})
                         await login(page,link,'alice')

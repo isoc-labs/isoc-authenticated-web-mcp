@@ -22,6 +22,9 @@ from test_e2e import call
 from test_public_http import Fixture,make_site
 
 CHROME=os.environ.get('ISOC_TEST_CHROMIUM')
+# Mock-site browser tests may run without the Chromium sandbox only in the isolated, one-shot
+# GitHub Actions environment (scripts/test.sh sets the opt-out there). Never honoured elsewhere.
+SANDBOX = not (os.environ.get('ISOC_TEST_NO_SANDBOX') == '1' and os.environ.get('GITHUB_ACTIONS') == 'true')
 
 
 def test_real_site_requires_tls(tmp_path):
@@ -81,7 +84,7 @@ def test_tls_login_mcp_exact_host_and_trust(tmp_path):
                 # Synthetic-only browser test: trust exactly this ephemeral certificate's
                 # SPKI, not a global ignore-errors switch. No real credentials are used.
                 async with async_playwright() as pw:
-                    b=await pw.chromium.launch(executable_path=CHROME,headless=True,chromium_sandbox=True,args=['--ignore-certificate-errors-spki-list='+spki])
+                    b=await pw.chromium.launch(executable_path=CHROME,headless=True,chromium_sandbox=SANDBOX,args=['--ignore-certificate-errors-spki-list='+spki])
                     try:await login_ui(await b.new_page(),link,'alice@example.com')
                     finally:await b.close()
                 assert (await call(c,'fetch',url=site.origin+'/docs/network.htm'))['text'].endswith('alice at docs.example.com')

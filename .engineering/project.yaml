@@ -5,7 +5,8 @@ engineering_system:
   mode: adopted
   baseline: 58c2aef219f30a3da8ab75a2f14b2578507d81f9
   ci_mode: shared
-  native_ci_workflows: []
+  native_ci_workflows:
+  - .github/workflows/rust.yml
   merge_gate_status: unknown
 project:
   name: isoc-authenticated-web-mcp
@@ -15,6 +16,7 @@ project:
   primary_user_surface: mixed
 domains:
 - core
+- rust
 platforms:
 - github-actions
 - linux

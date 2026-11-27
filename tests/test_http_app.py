@@ -13,6 +13,9 @@ from test_e2e import client,call
 from test_public_http import Fixture,make_site
 
 CHROME=os.environ.get('ISOC_TEST_CHROMIUM')
+# Mock-site browser tests may run without the Chromium sandbox only in the isolated, one-shot
+# GitHub Actions environment (scripts/test.sh sets the opt-out there). Never honoured elsewhere.
+SANDBOX = not (os.environ.get('ISOC_TEST_NO_SANDBOX') == '1' and os.environ.get('GITHUB_ACTIONS') == 'true')
 
 @asynccontextmanager
 async def serve(root,sites,factory,oauth_factory=None):
@@ -57,7 +60,7 @@ def test_http_mcp_real_ui_two_users_and_restart(tmp_path):
                 la=(await call(ca,'authenticate',website=a.origin))['login_url']
                 lb=(await call(cb,'authenticate',website=a.origin))['login_url']
                 async with async_playwright() as pw:
-                    browser=await pw.chromium.launch(executable_path=CHROME,headless=True,chromium_sandbox=True)
+                    browser=await pw.chromium.launch(executable_path=CHROME,headless=True,chromium_sandbox=SANDBOX)
                     try:
                         page=await browser.new_page();await login_ui(page,la,'alice@example.com')
                         assert (await call(cb,'auth_status',website=a.origin))['status']=='login_required'
