@@ -159,6 +159,16 @@ async fn mcp_wire_exact_five_tools_and_connection_binding() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list.pointer("/result/tools")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .all(|t| t
+                .pointer("/_meta/securitySchemes/0/scopes/0")
+                .and_then(Value::as_str)
+                == Some("web:read"))
+    );
     let names: std::collections::BTreeSet<_> = list
         .pointer("/result/tools")
         .and_then(Value::as_array)

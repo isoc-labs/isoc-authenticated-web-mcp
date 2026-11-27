@@ -161,7 +161,7 @@ impl Session {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        String::from_utf8(bytes).map_err(|_| SiteError::Content)
     }
     async fn request(
         &self,
@@ -347,19 +347,30 @@ impl Session {
             let meta = madcap::Metadata::parse(&meta_text)?;
             let mut search = madcap::Search::new(query)?;
             search.budget(&meta_text)?;
-            for n in 0..meta.stem_chunks {
-                search.add_stem(&self.asset(&format!("SearchStem_Chunk{n}.js")).await?)?;
+            for start in (0..meta.stem_chunks).step_by(4) {
+                let names: Vec<_> = (start..(start + 4).min(meta.stem_chunks))
+                    .map(|n| format!("SearchStem_Chunk{n}.js"))
+                    .collect();
+                let batch =
+                    futures_util::future::join_all(names.iter().map(|n| self.asset(n))).await;
+                for body in batch {
+                    search.add_stem(&body?)?;
+                }
             }
             let mut topics = Vec::new();
             let mut count = 0;
-            for (n, ids) in search.matches(&meta) {
-                count += ids.len();
-                topics.extend(search.topics(
-                    &self.site,
-                    n,
-                    &ids,
-                    &self.asset(&format!("SearchTopic_Chunk{n}.js")).await?,
-                )?);
+            let matches: Vec<_> = search.matches(&meta).into_iter().collect();
+            for group in matches.chunks(4) {
+                let names: Vec<_> = group
+                    .iter()
+                    .map(|(n, _)| format!("SearchTopic_Chunk{n}.js"))
+                    .collect();
+                let batch =
+                    futures_util::future::join_all(names.iter().map(|n| self.asset(n))).await;
+                for ((n, ids), body) in group.iter().zip(batch) {
+                    count += ids.len();
+                    topics.extend(search.topics(&self.site, *n, ids, &body?)?);
+                }
             }
             result.search_mode = "madcap_exact_word_and";
             result.matched_topic_count = Some(count);
@@ -582,3 +593,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "session_fixture.rs"]
+mod fixture;

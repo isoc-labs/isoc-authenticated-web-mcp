@@ -1032,15 +1032,22 @@ name = "isoc-site"
 version = "0.1.0"
 dependencies = [
  "cookie_store",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "isoc-http",
  "isoc-net",
  "reqwest",
+ "rustls",
  "scraper",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 

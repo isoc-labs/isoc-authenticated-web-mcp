@@ -1,0 +1,296 @@
+//! Test-only HTTPS fixture. No production resolver overrides, credentials or external traffic.
+#![allow(clippy::unwrap_used)]
+use super::*;
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tokio_rustls::TlsAcceptor;
+
+struct Fixture {
+    addr: SocketAddr,
+    cert: reqwest::Certificate,
+    expired: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+fn response(status: u16, kind: &str, body: &str, extra: &[(&str, &str)]) -> Response<Full<Bytes>> {
+    let mut r = Response::builder()
+        .status(status)
+        .header("content-type", kind);
+    for (k, v) in extra {
+        r = r.header(*k, *v);
+    }
+    r.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+        .unwrap()
+}
+async fn handle(
+    req: Request<Incoming>,
+    expired: Arc<AtomicBool>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    let cookies = req
+        .headers()
+        .get("cookie")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let authenticated = cookies.split(';').any(|c| c.trim() == "fixture_auth=yes")
+        && !expired.load(Ordering::SeqCst);
+    let body = req.into_body().collect().await.unwrap().to_bytes();
+    let form = String::from_utf8_lossy(&body);
+    let login = r#"<form method="post" action="/auth/start"><input name="csrf" type="hidden" value="fixture-csrf"><input name="email" type="email"></form>"#;
+    let otp = r#"<form method="post" action="/auth/verify"><input name="csrf" type="hidden" value="fixture-step"><input name="code" type="text"></form>"#;
+    let r = match (method.as_str(), path.as_str()) {
+        ("GET", "/auth/login") => response(
+            200,
+            "text/html",
+            login,
+            &[(
+                "set-cookie",
+                "fixture_step=initial; Path=/auth/; Secure; HttpOnly",
+            )],
+        ),
+        ("POST", "/auth/start")
+            if cookies.contains("fixture_step=initial")
+                && form.contains("csrf=fixture-csrf")
+                && form.contains("email=fixture%40example.com") =>
+        {
+            response(
+                200,
+                "text/html",
+                otp,
+                &[(
+                    "set-cookie",
+                    "fixture_step=next; Path=/auth/; Secure; HttpOnly",
+                )],
+            )
+        }
+        ("POST", "/auth/verify")
+            if cookies.contains("fixture_step=next")
+                && form.contains("csrf=fixture-step")
+                && form.contains("code=123456") =>
+        {
+            response(
+                303,
+                "text/html",
+                "",
+                &[
+                    ("location", "/docs/home.htm"),
+                    ("set-cookie", "fixture_auth=yes; Path=/; Secure; HttpOnly"),
+                ],
+            )
+        }
+        ("GET", p) if p.starts_with("/docs/") && !authenticated => {
+            response(302, "text/html", "", &[("location", "/auth/login")])
+        }
+        ("GET", "/docs/home.htm") => response(
+            200,
+            "text/html",
+            "<title>Private docs</title>Private docs",
+            &[],
+        ),
+        ("GET", "/docs/topic.htm") => response(
+            200,
+            "text/html",
+            "<title>Azure vTAP</title><main>Azure vTAP test fixture 한글</main>",
+            &[],
+        ),
+        ("GET", "/docs/Data/Search.js") => response(
+            200,
+            "application/javascript",
+            "define({s:['a','v'],t:[0]})",
+            &[],
+        ),
+        ("GET", "/docs/Data/SearchStem_Chunk0.js") => response(
+            200,
+            "application/javascript",
+            "define({az:{Azure:[1]}})",
+            &[],
+        ),
+        ("GET", "/docs/Data/SearchStem_Chunk1.js") => response(
+            200,
+            "application/javascript",
+            "define({vt:{vtap:[1]}})",
+            &[],
+        ),
+        ("GET", "/docs/Data/SearchTopic_Chunk0.js") => response(
+            200,
+            "application/javascript",
+            "define({'1':{u:'../topic.htm',t:'Azure vTAP'}})",
+            &[],
+        ),
+        _ => response(403, "text/html", "Denied", &[]),
+    };
+    Ok(r)
+}
+impl Fixture {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // Test certificate only, never trust it in the product.
+        let output = Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=docs.example.com",
+                "-addext",
+                "subjectAltName=DNS:docs.example.com",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-keyout",
+                "key.pem",
+                "-out",
+                "cert.pem",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let output = Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "x509", "-in", "cert.pem", "-outform", "DER", "-out", "cert.der",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let output = Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out",
+                "key.der",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let cert_der = std::fs::read(dir.path().join("cert.der")).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+            std::fs::read(dir.path().join("key.der")).unwrap(),
+        );
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            key.into(),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expired = Arc::new(AtomicBool::new(false));
+        let flag = expired.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let a = acceptor.clone();
+                let e = flag.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = a.accept(socket).await {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(tls),
+                                service_fn(move |req| handle(req, e.clone())),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let cert =
+            reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("cert.pem")).unwrap())
+                .unwrap();
+        Self {
+            addr,
+            cert,
+            expired,
+            task,
+            _dir: dir,
+        }
+    }
+    fn session(&self, profile: Option<&[u8]>) -> Session {
+        let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+        let mut session = Session::new(site, profile).unwrap();
+        // This test module is compiled only with cfg(test); production uses the public-IP pinned client.
+        session.client = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_only([self.cert.clone()])
+            .resolve("docs.example.com", self.addr)
+            .cookie_provider(session.jar.clone())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        session
+    }
+}
+
+#[tokio::test]
+async fn actual_https_form_otp_index_fetch_and_expiry() {
+    let fixture = Fixture::start().await;
+    let a = fixture.session(None);
+    assert!(!a.probe().await.unwrap());
+    let form = a.begin().await.unwrap();
+    assert_eq!(form.fields.first().unwrap().name, "email");
+    let form = a
+        .submit(
+            form,
+            BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(form.fields.first().unwrap().name, "code");
+    assert!(
+        a.submit(form, BTreeMap::from([("code".into(), "123456".into())]))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(a.probe().await.unwrap());
+    let results = a.search("Azure vTAP").await.unwrap();
+    assert_eq!(results.matched_topic_count, Some(1));
+    let url = &results.results.first().unwrap().url;
+    let doc = a.fetch(url, 0, None).await.unwrap();
+    assert!(doc.text.contains("Azure vTAP test fixture 한글"));
+    let b = fixture.session(None);
+    assert!(!b.probe().await.unwrap());
+    assert!(matches!(
+        b.fetch(url, 0, None).await,
+        Err(SiteError::LoginRequired)
+    ));
+    let profile = a.profile().unwrap();
+    drop(a);
+    let restored = fixture.session(Some(&profile));
+    assert!(restored.probe().await.unwrap());
+    fixture.expired.store(true, Ordering::SeqCst);
+    assert!(!restored.probe().await.unwrap());
+    assert!(matches!(
+        restored.search("Azure").await,
+        Err(SiteError::LoginRequired)
+    ));
+}

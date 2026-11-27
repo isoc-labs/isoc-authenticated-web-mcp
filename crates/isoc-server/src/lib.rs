@@ -13,8 +13,8 @@ use isoc_oauth::{Clock, Provider};
 use rmcp::{
     ErrorData, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult, MetaObject,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -37,6 +37,18 @@ fn tool(name: &'static str, description: &'static str, properties: Value, requir
         name,
         description,
         Arc::new(schema.as_object().cloned().unwrap_or_default()),
+    )
+    .with_meta(MetaObject(
+        json!({"securitySchemes":[{"type":"oauth2","scopes":["web:read"]}]})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    ))
+    .annotate(
+        ToolAnnotations::new()
+            .read_only(matches!(name, "auth_status" | "search" | "fetch"))
+            .destructive(name == "logout")
+            .open_world(true),
     )
 }
 fn tools() -> Vec<Tool> {
@@ -150,6 +162,15 @@ impl ServerHandler for Mcp {
             _ => return Err(ErrorData::invalid_params("unknown tool", None)),
         };
         let value = result.unwrap_or_else(|e| e.result());
+        // Only fixed tool names and service status, never arguments, source text or secrets.
+        eprintln!(
+            "mcp operation={} status={}",
+            req.name,
+            value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+        );
         Ok(CallToolResult::structured(value).into())
     }
 }
@@ -280,6 +301,7 @@ async fn redeem(
         .await
     {
         Ok((access, view)) => {
+            eprintln!("handoff redeem status={}", view.status);
             let mut r = safe(Json(view).into_response());
             set_cookie(&mut r, &access, 900);
             r
@@ -305,6 +327,7 @@ async fn action(
     };
     match result {
         Ok(view) => {
+            eprintln!("handoff action status={}", view.status);
             let clear = view.status != "in_progress";
             let mut r = safe(Json(view).into_response());
             if clear {
