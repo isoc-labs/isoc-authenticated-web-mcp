@@ -232,6 +232,39 @@ impl ProfileStore {
         }
     }
 
+    /// Remove well-formed profile files belonging to no live connection.
+    pub fn prune_except(
+        &self,
+        live: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, StoreError> {
+        let keep: std::collections::BTreeSet<_> =
+            live.iter().map(|s| digest("subject", s)).collect();
+        let mut removed = 0;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some((subject, site)) = name
+                .strip_suffix(".profile")
+                .and_then(|s| s.split_once('-'))
+            else {
+                continue;
+            };
+            let valid = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+            if valid(subject)
+                && valid(site)
+                && !keep.contains(subject)
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Delete every profile of a subject; returns how many were removed.
     pub fn delete_subject(&self, subject: &str) -> Result<usize, StoreError> {
         let prefix = format!("{}-", digest("subject", subject));

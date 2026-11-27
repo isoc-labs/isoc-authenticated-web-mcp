@@ -480,6 +480,38 @@ impl Provider {
         reap_inner(&mut g, &self.cfg, now)
     }
 
+    /// Test a connection without consuming or extending a token.
+    pub fn subject_active(&self, subject: &str) -> Result<bool, OAuthError> {
+        let g = self.lock()?;
+        let live: i64 =
+            g.db.query_row(
+                &format!("SELECT COUNT(*) FROM connections WHERE {LIVE} AND subject=?3"),
+                params![
+                    self.clock.now(),
+                    self.cfg.limits.unused_connection_ttl,
+                    subject
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        Ok(live == 1)
+    }
+
+    /// Live connection identifiers, for encrypted-profile cleanup.
+    pub fn live_subjects(&self) -> Result<std::collections::BTreeSet<String>, OAuthError> {
+        let g = self.lock()?;
+        let mut stmt =
+            g.db.prepare(&format!("SELECT subject FROM connections WHERE {LIVE}"))
+                .map_err(db)?;
+        stmt.query_map(
+            params![self.clock.now(), self.cfg.limits.unused_connection_ttl],
+            |r| r.get(0),
+        )
+        .map_err(db)?
+        .collect::<Result<_, _>>()
+        .map_err(db)
+    }
+
     /// Number of live connections.
     pub fn live_connections(&self) -> Result<usize, OAuthError> {
         let now = self.clock.now();

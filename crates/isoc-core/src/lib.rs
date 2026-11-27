@@ -1,0 +1,633 @@
+//! Connection-bound HTTP document service. No server-side browser.
+#![allow(clippy::missing_errors_doc)]
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use isoc_oauth::{Clock, Provider};
+use isoc_site::{Field, LoginForm, Session, Site, SiteError};
+use isoc_store::ProfileStore;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+/// At most this many distinct connections may have active operations.
+pub const ACTIVE_LIMIT: usize = 20;
+const MAX_GRANTS: usize = 40;
+const MAX_LOGINS: usize = 20;
+const GRANT_TTL: i64 = 300;
+const LOGIN_TTL: i64 = 900;
+type Pair = (String, String);
+
+/// Errors safe for presentation to the AI or human.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Unknown or ended connection.
+    #[error("connection no longer active")]
+    Unauthorized,
+    /// Unconfigured site.
+    #[error("website is not configured")]
+    UnsupportedSite,
+    /// Concurrent activity limit.
+    #[error("busy; retry shortly")]
+    Busy,
+    /// Handoff expired, consumed, or invalid.
+    #[error("invalid or expired sign-in link")]
+    InvalidHandoff,
+    /// Website error.
+    #[error(transparent)]
+    Site(#[from] SiteError),
+    /// State operation failed.
+    #[error("service state unavailable")]
+    Internal,
+}
+impl Error {
+    /// Result status for tool responses.
+    pub fn result(&self) -> Value {
+        let status = match self {
+            Self::Unauthorized => "unauthorized",
+            Self::UnsupportedSite => "unsupported_site",
+            Self::Busy => "busy",
+            Self::InvalidHandoff => "invalid_handoff",
+            Self::Site(SiteError::LoginRequired) => "login_required",
+            Self::Site(SiteError::Changed) => "document_changed",
+            Self::Site(SiteError::Content) => "unsupported_content",
+            _ => "error",
+        };
+        json!({"status":status,"message":self.to_string()})
+    }
+}
+fn random() -> Result<String, Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Internal)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+fn digest(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+fn token(s: &str) -> bool {
+    s.len() == 43
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[derive(Default)]
+struct Admission {
+    active: BTreeSet<Pair>,
+}
+impl Admission {
+    fn acquire(&mut self, key: &Pair) -> Result<(), Error> {
+        if self.active.contains(key) {
+            return Err(Error::Busy);
+        }
+        let own = self.active.iter().filter(|(s, _)| s == &key.0).count();
+        let subjects = self
+            .active
+            .iter()
+            .map(|(s, _)| s)
+            .collect::<BTreeSet<_>>()
+            .len();
+        if own >= 4 || (own == 0 && subjects >= ACTIVE_LIMIT) {
+            return Err(Error::Busy);
+        }
+        self.active.insert(key.clone());
+        Ok(())
+    }
+}
+struct Guard<'a> {
+    service: &'a Service,
+    key: Pair,
+}
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.service.state.lock() {
+            state.admission.active.remove(&self.key);
+        }
+    }
+}
+struct Grant {
+    pair: Pair,
+    expires: i64,
+}
+struct Login {
+    pair: Pair,
+    expires: i64,
+    grant_digest: String,
+    session: Session,
+    form: LoginForm,
+}
+#[derive(Default)]
+struct State {
+    admission: Admission,
+    grants: HashMap<String, Grant>,
+    logins: HashMap<String, Login>,
+}
+/// Human-visible login state. Does not contain hidden input values or website cookies.
+#[derive(Serialize)]
+pub struct LoginView {
+    /// in_progress or authenticated/cancelled.
+    pub status: &'static str,
+    /// Configured website.
+    pub website: String,
+    /// Human input fields.
+    pub fields: Vec<Field>,
+}
+fn view(login: &Login) -> LoginView {
+    LoginView {
+        status: "in_progress",
+        website: login.pair.1.clone(),
+        fields: login.form.fields.clone(),
+    }
+}
+/// Shared service state.
+pub struct Service {
+    provider: Arc<Provider>,
+    profiles: Arc<ProfileStore>,
+    clock: Arc<dyn Clock>,
+    base: String,
+    sites: BTreeMap<String, Site>,
+    state: Mutex<State>,
+}
+impl Service {
+    /// Start with explicitly configured sites and one persistent encrypted profile store.
+    pub fn new(
+        provider: Arc<Provider>,
+        profiles: Arc<ProfileStore>,
+        clock: Arc<dyn Clock>,
+        base: String,
+        sites: Vec<Site>,
+    ) -> Result<Self, Error> {
+        isoc_net::HttpsOrigin::parse(&base).map_err(|_| Error::UnsupportedSite)?;
+        if base != provider.config().issuer
+            || format!("{base}/mcp") != provider.config().resource
+            || sites.is_empty()
+            || sites.len() > 32
+        {
+            return Err(Error::UnsupportedSite);
+        }
+        let mut configured = BTreeMap::new();
+        for site in sites {
+            site.validate()?;
+            if configured.insert(site.origin.clone(), site).is_some() {
+                return Err(Error::UnsupportedSite);
+            }
+        }
+        Ok(Self {
+            provider,
+            profiles,
+            clock,
+            base,
+            sites: configured,
+            state: Mutex::new(State::default()),
+        })
+    }
+    fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
+        self.state.lock().map_err(|_| Error::Internal)
+    }
+    fn live(&self, subject: &str) -> Result<(), Error> {
+        if self
+            .provider
+            .subject_active(subject)
+            .map_err(|_| Error::Internal)?
+        {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+    fn site(&self, origin: &str) -> Result<&Site, Error> {
+        self.sites.get(origin).ok_or(Error::UnsupportedSite)
+    }
+    /// Resolve a document URL only against configured document scopes.
+    pub fn origin_for_url(&self, url: &str) -> Result<String, Error> {
+        self.sites
+            .values()
+            .find(|s| s.document(url).is_ok())
+            .map(|s| s.origin.clone())
+            .ok_or(Error::UnsupportedSite)
+    }
+    fn operation(&self, key: &Pair) -> Result<Guard<'_>, Error> {
+        let mut state = self.lock()?;
+        self.live(&key.0)?;
+        self.site(&key.1)?;
+        state.admission.acquire(key)?;
+        Ok(Guard {
+            service: self,
+            key: key.clone(),
+        })
+    }
+    fn prune(state: &mut State, now: i64) {
+        state.grants.retain(|_, g| g.expires > now);
+        state.logins.retain(|_, l| l.expires > now);
+    }
+    /// Issue an expiring one-use link for the caller's configured site.
+    pub fn authenticate(&self, subject: &str, origin: &str) -> Result<Value, Error> {
+        let mut state = self.lock()?;
+        self.live(subject)?;
+        self.site(origin)?;
+        Self::prune(&mut state, self.clock.now());
+        let pair = (subject.to_owned(), origin.to_owned());
+        if state.admission.active.contains(&pair) || state.logins.values().any(|l| l.pair == pair) {
+            return Err(Error::Busy);
+        }
+        state.grants.retain(|_, g| g.pair != pair);
+        if state.grants.len() >= MAX_GRANTS {
+            return Err(Error::Busy);
+        }
+        let grant = random()?;
+        state.grants.insert(
+            digest(&grant),
+            Grant {
+                pair,
+                expires: self.clock.now() + GRANT_TTL,
+            },
+        );
+        Ok(
+            json!({"status":"login_required","website":origin,"login_url":format!("{}/login#{}",self.base,grant),"expires_in":GRANT_TTL}),
+        )
+    }
+    /// Redeem a link in the human's browser. Reopening is permitted only with its original live cookie.
+    /// The returned secret is for an HttpOnly cookie, never for an MCP tool response.
+    pub async fn redeem(
+        &self,
+        grant: &str,
+        cookie: Option<&str>,
+    ) -> Result<(String, LoginView), Error> {
+        if !token(grant) {
+            return Err(Error::InvalidHandoff);
+        }
+        let hash = digest(grant);
+        let pair = {
+            let mut state = self.lock()?;
+            Self::prune(&mut state, self.clock.now());
+            if let Some(c) = cookie.filter(|c| token(c))
+                && let Some(login) = state.logins.get(&digest(c))
+                && login.grant_digest == hash
+            {
+                self.live(&login.pair.0)?;
+                return Ok((c.to_owned(), view(login)));
+            }
+            state
+                .grants
+                .get(&hash)
+                .ok_or(Error::InvalidHandoff)?
+                .pair
+                .clone()
+        };
+        let _guard = self.operation(&pair)?;
+        {
+            let mut state = self.lock()?;
+            if state.logins.len() >= MAX_LOGINS {
+                return Err(Error::Busy);
+            }
+            let g = state.grants.remove(&hash).ok_or(Error::InvalidHandoff)?;
+            if g.expires <= self.clock.now() || g.pair != pair {
+                return Err(Error::InvalidHandoff);
+            }
+        }
+        let session = Session::new(self.site(&pair.1)?.clone(), None)?;
+        let form = session.begin().await?;
+        let mut state = self.lock()?;
+        self.live(&pair.0)?;
+        if state.logins.len() >= MAX_LOGINS {
+            return Err(Error::Busy);
+        }
+        let access = random()?;
+        let login = Login {
+            pair,
+            expires: self.clock.now() + LOGIN_TTL,
+            grant_digest: hash,
+            session,
+            form,
+        };
+        let result = view(&login);
+        state.logins.insert(digest(&access), login);
+        Ok((access, result))
+    }
+    fn login_pair(&self, access: &str) -> Result<Pair, Error> {
+        if !token(access) {
+            return Err(Error::InvalidHandoff);
+        }
+        let mut state = self.lock()?;
+        Self::prune(&mut state, self.clock.now());
+        let l = state
+            .logins
+            .get(&digest(access))
+            .ok_or(Error::InvalidHandoff)?;
+        self.live(&l.pair.0)?;
+        Ok(l.pair.clone())
+    }
+    /// Restore the current form after page reload.
+    pub fn view(&self, access: &str) -> Result<LoginView, Error> {
+        let _ = self.login_pair(access)?;
+        let state = self.lock()?;
+        let login = state
+            .logins
+            .get(&digest(access))
+            .ok_or(Error::InvalidHandoff)?;
+        self.live(&login.pair.0)?;
+        Ok(view(login))
+    }
+    /// Cancel a pending human sign-in.
+    pub fn cancel(&self, access: &str) -> Result<LoginView, Error> {
+        let pair = self.login_pair(access)?;
+        let _guard = self.operation(&pair)?;
+        self.lock()?
+            .logins
+            .remove(&digest(access))
+            .ok_or(Error::InvalidHandoff)?;
+        Ok(LoginView {
+            status: "cancelled",
+            website: pair.1,
+            fields: Vec::new(),
+        })
+    }
+    /// Submit one form; a failed or interrupted request is not automatically retried.
+    pub async fn submit(
+        &self,
+        access: &str,
+        values: BTreeMap<String, String>,
+    ) -> Result<LoginView, Error> {
+        let pair = self.login_pair(access)?;
+        let _guard = self.operation(&pair)?;
+        let hash = digest(access);
+        let login = self
+            .lock()?
+            .logins
+            .remove(&hash)
+            .ok_or(Error::InvalidHandoff)?;
+        let Login {
+            pair,
+            expires,
+            grant_digest,
+            session,
+            form,
+        } = login;
+        let next = session.submit(form, values).await?;
+        let mut state = self.lock()?;
+        self.live(&pair.0)?;
+        if expires <= self.clock.now() {
+            return Err(Error::InvalidHandoff);
+        }
+        if let Some(form) = next {
+            let login = Login {
+                pair,
+                expires,
+                grant_digest,
+                session,
+                form,
+            };
+            let result = view(&login);
+            state.logins.insert(hash, login);
+            Ok(result)
+        } else {
+            self.profiles
+                .save(&pair.0, &pair.1, &session.profile()?)
+                .map_err(|_| Error::Internal)?;
+            Ok(LoginView {
+                status: "authenticated",
+                website: pair.1,
+                fields: Vec::new(),
+            })
+        }
+    }
+    async fn query(&self, subject: &str, origin: &str, mode: Query<'_>) -> Result<Value, Error> {
+        let pair = (subject.to_owned(), origin.to_owned());
+        let _guard = self.operation(&pair)?;
+        let Some(profile) = self
+            .profiles
+            .load(subject, origin)
+            .map_err(|_| Error::Internal)?
+        else {
+            return Ok(json!({"status":"login_required"}));
+        };
+        let session = Session::new(self.site(origin)?.clone(), Some(&profile))?;
+        let result = match mode {
+            Query::Status => session.probe().await.map(
+                |ok| json!({"status":if ok{"authenticated"}else{"login_required"},"engine":"http"}),
+            ),
+            Query::Search(q) => session
+                .search(q)
+                .await
+                .and_then(|r| serde_json::to_value(r).map_err(|_| SiteError::Content)),
+            Query::Fetch(u, o, r) => session
+                .fetch(u, o, r)
+                .await
+                .and_then(|r| serde_json::to_value(r).map_err(|_| SiteError::Content)),
+        };
+        let _state = self.lock()?;
+        self.live(subject)?;
+        match result {
+            Ok(v) if v.get("status").and_then(Value::as_str) == Some("login_required") => {
+                self.profiles
+                    .delete(subject, origin)
+                    .map_err(|_| Error::Internal)?;
+                Ok(v)
+            }
+            Err(SiteError::LoginRequired) => {
+                self.profiles
+                    .delete(subject, origin)
+                    .map_err(|_| Error::Internal)?;
+                Ok(json!({"status":"login_required"}))
+            }
+            Ok(v) => {
+                self.profiles
+                    .save(subject, origin, &session.profile()?)
+                    .map_err(|_| Error::Internal)?;
+                Ok(v)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Check the current site authentication.
+    pub async fn auth_status(&self, subject: &str, origin: &str) -> Result<Value, Error> {
+        self.query(subject, origin, Query::Status).await
+    }
+    /// Search authorized source documents.
+    pub async fn search(&self, subject: &str, origin: &str, q: &str) -> Result<Value, Error> {
+        self.query(subject, origin, Query::Search(q)).await
+    }
+    /// Retrieve one authorized source document.
+    pub async fn fetch(
+        &self,
+        subject: &str,
+        url: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<Value, Error> {
+        let origin = self.origin_for_url(url)?;
+        self.query(subject, &origin, Query::Fetch(url, offset, revision))
+            .await
+    }
+    /// Delete site-specific grants, login and stored cookies.
+    pub fn logout(&self, subject: &str, origin: &str) -> Result<Value, Error> {
+        let pair = (subject.to_owned(), origin.to_owned());
+        let _guard = self.operation(&pair)?;
+        let mut state = self.lock()?;
+        state.grants.retain(|_, g| g.pair != pair);
+        state.logins.retain(|_, l| l.pair != pair);
+        self.profiles
+            .delete(subject, origin)
+            .map_err(|_| Error::Internal)?;
+        Ok(json!({"status":"logged_out"}))
+    }
+    /// Revocation hook; in-flight operations recheck live connection before publishing/saving.
+    pub fn ended(&self, subject: &str) -> Result<(), Error> {
+        let mut state = self.lock()?;
+        state.grants.retain(|_, g| g.pair.0 != subject);
+        state.logins.retain(|_, l| l.pair.0 != subject);
+        self.profiles
+            .delete_subject(subject)
+            .map_err(|_| Error::Internal)?;
+        Ok(())
+    }
+    /// Reap expired grants and connections; reconcile encrypted profiles after restarts or cleanup failures.
+    pub fn reap(&self) -> Result<(), Error> {
+        let mut state = self.lock()?;
+        self.provider.reap().map_err(|_| Error::Internal)?;
+        let live = self.provider.live_subjects().map_err(|_| Error::Internal)?;
+        Self::prune(&mut state, self.clock.now());
+        state.grants.retain(|_, g| live.contains(&g.pair.0));
+        state.logins.retain(|_, l| live.contains(&l.pair.0));
+        self.profiles
+            .prune_except(&live)
+            .map_err(|_| Error::Internal)?;
+        Ok(())
+    }
+}
+enum Query<'a> {
+    Status,
+    Search(&'a str),
+    Fetch(&'a str, usize, Option<&'a str>),
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn admission_twenty_distinct_and_bounded_parallel() {
+        let mut a = Admission::default();
+        for n in 0..20 {
+            a.acquire(&(n.to_string(), "site-a".to_owned())).unwrap();
+        }
+        assert!(matches!(
+            a.acquire(&("20".to_owned(), "site-a".to_owned())),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            a.acquire(&("0".to_owned(), "site-a".to_owned())),
+            Err(Error::Busy)
+        ));
+        for s in ["b", "c", "d"] {
+            a.acquire(&("0".to_owned(), s.to_owned())).unwrap();
+        }
+        assert!(matches!(
+            a.acquire(&("0".to_owned(), "e".to_owned())),
+            Err(Error::Busy)
+        ));
+        a.active.remove(&("1".to_owned(), "site-a".to_owned()));
+        a.acquire(&("20".to_owned(), "site-a".to_owned())).unwrap();
+    }
+    #[test]
+    fn isolated_grants_and_cleanup_after_revocation() {
+        use isoc_oauth::{AuthorizeRequest, CodeExchange, Config, SystemClock};
+        use isoc_store::StoreKey;
+        let clock = Arc::new(SystemClock);
+        let base = "https://browser.example.com";
+        let res = format!("{base}/mcp");
+        let provider =
+            Arc::new(Provider::open(None, Config::new(base, &res), clock.clone()).unwrap());
+        let cb = "https://chatgpt.com/connector/oauth/test";
+        let client = provider.register_client(&[cb.to_owned()]).unwrap();
+        let connect = || {
+            let verifier = "a".repeat(64);
+            let id = provider
+                .begin_authorize(&AuthorizeRequest {
+                    client_id: client.client_id.clone(),
+                    redirect_uri: cb.to_owned(),
+                    response_type: "code".into(),
+                    code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+                    code_challenge_method: "S256".into(),
+                    scope: Some("web:read".into()),
+                    state: None,
+                    resource: Some(res.clone()),
+                })
+                .unwrap();
+            let browser = provider
+                .consent(&id, None)
+                .unwrap()
+                .new_browser_secret
+                .unwrap();
+            let redirect = provider.decide(&id, &browser, true).unwrap();
+            let code = redirect
+                .url
+                .split_once('?')
+                .unwrap()
+                .1
+                .split('&')
+                .find_map(|p| p.strip_prefix("code="))
+                .unwrap();
+            let pair = provider
+                .exchange_code(&CodeExchange {
+                    client_id: client.client_id.clone(),
+                    code: code.to_owned(),
+                    redirect_uri: cb.to_owned(),
+                    code_verifier: verifier,
+                    resource: Some(res.clone()),
+                })
+                .unwrap();
+            let subject = provider.verify(&pair.access_token).unwrap();
+            (subject, pair)
+        };
+        let (a, ta) = connect();
+        let (b, _tb) = connect();
+        assert_ne!(a, b);
+        let temp = tempfile::tempdir().unwrap();
+        let profiles =
+            Arc::new(ProfileStore::open(temp.path(), StoreKey::from_bytes([3; 32])).unwrap());
+        let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap();
+        let origin = site.origin.clone();
+        let svc = Service::new(
+            provider.clone(),
+            profiles.clone(),
+            clock,
+            base.to_owned(),
+            vec![site],
+        )
+        .unwrap();
+        profiles.save(&a, &origin, b"fixture a").unwrap();
+        profiles.save(&b, &origin, b"fixture b").unwrap();
+        assert!(
+            svc.authenticate(&a, &origin)
+                .unwrap()
+                .get("login_url")
+                .is_some()
+        );
+        assert!(
+            svc.authenticate(&b, &origin)
+                .unwrap()
+                .get("login_url")
+                .is_some()
+        );
+        assert_eq!(svc.lock().unwrap().grants.len(), 2);
+        provider
+            .revoke(&client.client_id, &ta.refresh_token)
+            .unwrap();
+        assert!(matches!(
+            svc.authenticate(&a, &origin),
+            Err(Error::Unauthorized)
+        ));
+        svc.reap().unwrap();
+        assert!(profiles.load(&a, &origin).unwrap().is_none());
+        assert_eq!(
+            profiles.load(&b, &origin).unwrap(),
+            Some(b"fixture b".to_vec())
+        );
+        assert_eq!(svc.lock().unwrap().grants.len(), 1);
+        svc.logout(&b, &origin).unwrap();
+        assert!(profiles.load(&b, &origin).unwrap().is_none());
+        assert!(svc.lock().unwrap().grants.is_empty());
+    }
+}
