@@ -1,6 +1,6 @@
 # Rust Core Engine migration
 
-Owner direction 2026-11-27: Rust becomes the primary engine; Python remains only as the reference during migration and, if JavaScript rendering is needed, as a minimal Playwright worker. Nothing here is deployed; `https://browser.isoc.ooo/mcp` stays fail-closed (HTTP 503) until the new engine passes its gates.
+Owner direction 2026-11-27: Rust is the only product runtime. Python is a temporary migration reference only. The owner-approved HTTP-only scope in PRODUCT_SPEC.md supersedes all earlier browser-worker plans. Nothing here is deployed; `https://browser.isoc.ooo/mcp` stays fail-closed (HTTP 503) until the new engine passes its gates.
 
 Status legend used below: **verified** = observed by an executed test in this repository; **unverified** = not executed; **design** = decision, not yet implemented.
 
@@ -35,7 +35,7 @@ Discovery metadata and protected-resource metadata; DCR restricted to ChatGPT ca
 
 ### Not verified (do not claim)
 
-Real ChatGPT/Claude connection, real Stellar Cyber login and search through the new path, mobile login screen restoration, Claude's callback URL allowlisting, 20-user capacity on this host, browser fallback isolation, backup/restore of the new store, performance comparison.
+Real ChatGPT/Claude connection, real Stellar Cyber login and search through the new path, mobile login screen restoration, Claude's callback URL allowlisting, 20-user capacity on this host, backup/restore of the new store, performance comparison.
 
 ## Feature migration matrix
 
@@ -49,7 +49,7 @@ Real ChatGPT/Claude connection, real Stellar Cyber login and search through the 
 | `state.py`, `backup.py` | encrypted profiles, identity DB, offline backup | `isoc-store` | new format (AEAD bound to subject and origin); existing Fernet profiles are not migrated, the user signs in again |
 | `http_app.py`, `handoff_http.py` | MCP tools, login handoff UI, middleware | `isoc-server` | axum + rmcp; static handoff UI kept |
 | `oauth.py`, keycloak scripts/config, `trial_app.py`, `http_engine.py`, `app.py`, `browser.py` | external IdP, one-off trial, fixture-only paths | none | retire in Phase 5 (Git history preserves them) |
-| Playwright usage | browser fallback | `worker/` (Python, later) | only for JavaScript-required sites, supervised by Rust |
+| Playwright usage | server-side browser fallback | none | explicitly out of scope; retire legacy implementation and its browser-only tests |
 
 Each reference test maps to a Rust test of the same behaviour; the Python tests are never counted as Rust results.
 
@@ -63,7 +63,7 @@ Each reference test maps to a Rust test of the same behaviour; the Python tests 
 ## Test and CI policy (owner decision 2026-11-28)
 
 * **Development CI is for functional checks; production security checks run on the release candidate.** Test infrastructure is not the product, so it stays small.
-* **Chromium sandbox.** Mock-site, mock-credential browser tests may run without the Chromium sandbox only inside the isolated one-shot GitHub Actions environment (`scripts/test.sh` sets `ISOC_TEST_NO_SANDBOX`, and the tests honour it only when `GITHUB_ACTIONS=true`). Local runs keep the sandbox. Production code (`src/isoc_web/browser.py`, and the Rust-managed browser worker) always runs the browser sandboxed and per-user isolated, and any environment handling real credentials or real sites keeps both.
+* **Chromium sandbox.** Mock-site, mock-credential browser tests may run without the Chromium sandbox only inside the isolated one-shot GitHub Actions environment (`scripts/test.sh` sets `ISOC_TEST_NO_SANDBOX`, and the tests honour it only when `GITHUB_ACTIONS=true`). Local runs keep the sandbox. Legacy browser runtime is not a deliverable; remove it during cutover. Actual user-browser consent/login validation remains required.
 * **Independent pipelines.** Rust has its own native workflow (`.github/workflows/rust.yml`: quality and supply-chain jobs, own runners, no Python). The Python suites stay in the shared Engineering System job. A Python or browser-environment failure cannot stop Rust CI, and the reverse.
 * **Legacy removal.** A Python feature, its tests and its code are removed only after the Rust replacement has passed an equivalent functional check. Nothing is deleted or skipped before that. `tests/test_connection_oauth.py` is a requirements spec for Rust, not a Python CI gate (it is not in any scenario command).
 * **Supply chain.** `cargo-deny`/`cargo-audit` run as pinned, hash-verified release binaries.

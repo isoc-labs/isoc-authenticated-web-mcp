@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 isoc-net = { path = "../isoc-net", version = "0.1.0" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "cookies", "form"] }
 thiserror = "2"
 tokio = { version = "1", features = ["net", "time"] }
 

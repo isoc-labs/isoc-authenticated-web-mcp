@@ -1,5 +1,8 @@
 # Accountless MCP connection authorization
 
+> Normative scope: docs/PRODUCT_SPEC.md (owner-approved HTTP-only Rust). Existing Python examples are migration-reference material until replaced; all server-side browser fallback and external identity-provider plans are superseded. Real user-browser approval and authentication remain in scope.
+
+
 Owner direction 2026-11-27: remove Google and external account sign-in from the product. No member signup, external identity provider, email verification, or administrator approval. This is not an unauthenticated private-data endpoint.
 
 ## User flow

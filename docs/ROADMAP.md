@@ -1,3 +1,19 @@
+# Active roadmap — HTTP-only Rust product
+
+Implementer: CHATGPT_CHAT (owner explicit). Host: DEV DR Atlas; repository: isoc-labs/isoc-authenticated-web-mcp; branch rust-core; PR #1. Normative scope: [PRODUCT_SPEC.md](PRODUCT_SPEC.md). Historical records below are evidence, not current work. No browser fallback or Python runtime in the target. No production activation authorized.
+
+- [x] Owner-approved product specification saved.
+- [x] Rust network policy, pinned HTTP client, encrypted store, accountless OAuth modules implemented by previous work (unit evidence; real client acceptance pending).
+- [ ] Rust HTTP site engine: HTML extraction, revision pagination, MadCap parsing and search, scoped cookie/form session and actual HTTP transport; qualify new code and real unauthenticated site probe, then integration.
+- [ ] Core service: 20 distinct active connections, serialized per-site state, bounded login grants, revoke/expiry/logouts, encrypted persistence.
+- [ ] MCP + human handoff HTTP service: five tools; native SDK compatibility, secure transport, actual consent/login UI.
+- [ ] Qualify full synthetic MCP workflow, real client and actual Stellar OTP/search, second authorized site, restart and expiry, 20 active clients.
+- [ ] Retire Python reference and explicitly out-of-scope server-browser code/tests/CI, align deployment and backup; actual user acceptance and owner-approved cutover.
+
+Checkpoint: isoc-site implemented HTTP form parsing/submission, scoped cookie round-trip, pinned HTTPS requests, native/partial search and bounded data-only MadCap index, Unicode revision pagination. 9 local site tests PASS, live Stellar GET-only preauth PASS (no email challenge), affected clippy/fmt, deny and audit PASS. Authenticated POST/search through the new Rust engine is unverified. Browser-only Python E2E scenario removed from active CI scope (owner excluded server-side browser); HTTP handoff UI and TLS reference tests retained until Rust equivalence. Next: core service with bounded per-connection admission and lifecycle, then MCP/handoff server, synthetic and actual external acceptance. No new external account system or browser runtime.
+
+## Historical roadmap and evidence (superseded)
+
 # Roadmap / active development packet
 Implementer: CHATGPT_CHAT. Development host: DEV DR Atlas (dev-atlas). Local repository /home/aella/isoc-authenticated-web-mcp, main. Intended private GitHub: isoc-labs/isoc-authenticated-web-mcp (404, current GitHub tool does not expose create_repository). No production change authorized by this packet.
 - [x] P0 local MCP/identity/profile/search/login handoff prototype + synthetic E2E, pinned dependencies and local encrypted profile backup/restore.

@@ -1,5 +1,8 @@
 # ISOC Authenticated Web MCP
 
+> Normative scope: docs/PRODUCT_SPEC.md (owner-approved HTTP-only Rust). Existing Python examples are migration-reference material until replaced; all server-side browser fallback and external identity-provider plans are superseded. Real user-browser approval and authentication remain in scope.
+
+
 Self-hosted AI access to web documentation under each user's own authorized session. No shared operator credentials, manual member registry, hosted-browser subscription or LLM API. Intended user flow: add the remote MCP URL; ask the AI to authenticate a website; follow a private login link; then ask ordinary questions. Reauthenticate when the website expires its session.
 
 ## Development status

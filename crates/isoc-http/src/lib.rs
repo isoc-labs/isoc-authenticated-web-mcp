@@ -51,6 +51,28 @@ pub fn build_client_with<L: Lookup + 'static>(
     settings: &ClientSettings,
     lookup: L,
 ) -> Result<reqwest::Client, ClientError> {
+    configured_builder(origin, settings, lookup)
+        .build()
+        .map_err(ClientError)
+}
+
+/// Build an exact-origin client using a caller-owned cookie store.
+pub fn build_cookie_client<C: reqwest::cookie::CookieStore + 'static>(
+    origin: &HttpsOrigin,
+    settings: &ClientSettings,
+    cookies: Arc<C>,
+) -> Result<reqwest::Client, ClientError> {
+    configured_builder(origin, settings, SystemLookup)
+        .cookie_provider(cookies)
+        .build()
+        .map_err(ClientError)
+}
+
+fn configured_builder<L: Lookup + 'static>(
+    origin: &HttpsOrigin,
+    settings: &ClientSettings,
+    lookup: L,
+) -> reqwest::ClientBuilder {
     let resolver = Arc::new(ReqwestResolver(Arc::new(PinnedResolver::new(
         origin.host(),
         lookup,
@@ -65,8 +87,6 @@ pub fn build_client_with<L: Lookup + 'static>(
         .pool_idle_timeout(Duration::from_secs(30))
         .user_agent(concat!("isoc-web-mcp/", env!("CARGO_PKG_VERSION")))
         .dns_resolver(resolver)
-        .build()
-        .map_err(ClientError)
 }
 
 struct ReqwestResolver<L>(Arc<PinnedResolver<L>>);

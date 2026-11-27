@@ -1,0 +1,329 @@
+//! HTTP-only site configuration, HTML document extraction, and bounded search.
+#![allow(clippy::missing_errors_doc)]
+use isoc_net::HttpsOrigin;
+use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+/// Site-level failure, without upstream content or secrets.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SiteError {
+    /// Site authentication expired or absent.
+    #[error("website login required")]
+    LoginRequired,
+    /// Outbound request failed.
+    #[error("site request failed")]
+    Transport,
+    /// Unconfigured or invalid path.
+    #[error("outside configured site scope")]
+    Scope,
+    /// Malformed or unsupported document.
+    #[error("unsupported document")]
+    Content,
+    /// Bounded size limit.
+    #[error("size budget exceeded")]
+    Size,
+    /// Invalid continuation.
+    #[error("invalid document continuation")]
+    Offset,
+    /// Continuation belongs to a different document version.
+    #[error("document changed; restart from offset zero")]
+    Changed,
+}
+/// Maximum raw HTML response.
+pub const MAX_BODY: usize = 2 * 1024 * 1024;
+/// Maximum characters in one fetch response.
+pub const PAGE_CHARS: usize = 20_000;
+
+/// Explicit configuration; paths are not discovered by sending credentials to arbitrary URLs.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Site {
+    /// Exact HTTPS origin.
+    pub origin: String,
+    /// Login path.
+    pub login_path: String,
+    /// Allowed authentication prefix.
+    pub auth_prefix: String,
+    /// Protected probe path.
+    pub probe_path: String,
+    /// Document path prefix.
+    pub document_prefix: String,
+    /// Text marker on the authenticated probe.
+    pub content_marker: String,
+    /// Optional native search path.
+    pub search_path: Option<String>,
+    /// Query parameter for native search.
+    #[serde(default = "default_search")]
+    pub search_parameter: String,
+    /// Optional return parameter for login.
+    pub return_parameter: Option<String>,
+    /// Optional published search index.
+    pub search_index: Option<String>,
+}
+fn default_search() -> String {
+    "q".to_owned()
+}
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+impl Site {
+    /// Validate the configured boundaries.
+    pub fn validate(&self) -> Result<(), SiteError> {
+        let policy = HttpsOrigin::parse(&self.origin).map_err(|_| SiteError::Scope)?;
+        for path in [
+            &self.login_path,
+            &self.auth_prefix,
+            &self.probe_path,
+            &self.document_prefix,
+        ]
+        .into_iter()
+        .chain(self.search_path.iter())
+        {
+            if !path.starts_with('/') || path.contains(['?', '#']) {
+                return Err(SiteError::Scope);
+            }
+            policy
+                .check(&format!("{}{}", self.origin, path))
+                .map_err(|_| SiteError::Scope)?;
+        }
+        if !self.auth_prefix.ends_with('/')
+            || !self.document_prefix.ends_with('/')
+            || !self.login_path.starts_with(&self.auth_prefix)
+            || !self.probe_path.starts_with(&self.document_prefix)
+            || self.document_prefix.starts_with(&self.auth_prefix)
+            || self.auth_prefix.starts_with(&self.document_prefix)
+            || self.content_marker.trim().is_empty()
+            || self
+                .search_path
+                .as_ref()
+                .is_some_and(|s| !s.starts_with(&self.document_prefix))
+            || self.search_index.as_deref().is_some_and(|s| s != "madcap")
+            || (self.search_path.is_some() && self.search_index.is_some())
+            || !identifier(&self.search_parameter)
+            || self
+                .return_parameter
+                .as_deref()
+                .is_some_and(|s| !identifier(s))
+        {
+            return Err(SiteError::Scope);
+        }
+        Ok(())
+    }
+    /// Check document path and exact origin.
+    pub fn document(&self, raw: &str) -> Result<Url, SiteError> {
+        self.scoped(raw, &self.document_prefix)
+    }
+    /// Check authentication path and exact origin.
+    pub fn authentication(&self, raw: &str) -> Result<Url, SiteError> {
+        self.scoped(raw, &self.auth_prefix)
+    }
+    fn scoped(&self, raw: &str, prefix: &str) -> Result<Url, SiteError> {
+        HttpsOrigin::parse(&self.origin)
+            .and_then(|p| p.check(raw))
+            .map_err(|_| SiteError::Scope)?;
+        let url = Url::parse(raw).map_err(|_| SiteError::Scope)?;
+        if !url.path().starts_with(prefix) {
+            return Err(SiteError::Scope);
+        }
+        Ok(url)
+    }
+    /// Resolve an HTML link, discard its fragment, and enforce document scope.
+    pub fn document_link(&self, base: &str, href: &str) -> Result<Url, SiteError> {
+        let base = self.document(base)?;
+        // Relative links may navigate up within the explicitly configured document tree.
+        // Absolute URLs are checked before the URL parser can normalize them.
+        if href.starts_with("https://") {
+            self.document(href.split('#').next().unwrap_or_default())?;
+        } else if href.starts_with("//")
+            || href.contains('\\')
+            || href.chars().any(char::is_control)
+        {
+            return Err(SiteError::Scope);
+        }
+        let mut url = base.join(href).map_err(|_| SiteError::Scope)?;
+        url.set_fragment(None);
+        self.document(url.as_str())
+    }
+}
+/// Extracted document or search result reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Link {
+    /// Original URL, validated by the caller.
+    pub url: String,
+    /// Link title.
+    pub title: String,
+}
+/// Extracted readable page, without executing any page script.
+#[derive(Debug)]
+pub struct Page {
+    /// Title.
+    pub title: String,
+    /// Plain text.
+    pub text: String,
+    /// Raw link targets and titles.
+    pub links: Vec<Link>,
+    /// Indicates an HTTP login form may be present.
+    pub login_form: bool,
+    post_actions: Vec<String>,
+}
+fn selector(s: &str) -> Result<Selector, SiteError> {
+    Selector::parse(s).map_err(|_| SiteError::Content)
+}
+fn normalized<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    words
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+impl Page {
+    /// Parse bounded HTML as data.
+    pub fn parse(body: &str) -> Result<Self, SiteError> {
+        if body.len() > MAX_BODY {
+            return Err(SiteError::Size);
+        }
+        let html = Html::parse_document(body);
+        let title = html
+            .select(&selector("title")?)
+            .next()
+            .map(|e| normalized(e.text()))
+            .unwrap_or_default();
+        let text = normalized(html.tree.nodes().filter_map(|node| {
+            let text = node.value().as_text()?;
+            if node.ancestors().any(|n| {
+                n.value().as_element().is_some_and(|e| {
+                    matches!(e.name(), "script" | "style" | "template" | "noscript")
+                })
+            }) {
+                return None;
+            }
+            Some(text.as_ref())
+        }));
+        let links = html
+            .select(&selector("a[href]")?)
+            .filter_map(|a| {
+                Some(Link {
+                    url: a.value().attr("href")?.to_owned(),
+                    title: normalized(a.text()),
+                })
+            })
+            .take(4096)
+            .collect();
+        let input_selector = selector("input")?;
+        let login_form = html.select(&selector("form")?).any(|f| {
+            f.value()
+                .attr("method")
+                .is_some_and(|m| m.eq_ignore_ascii_case("post"))
+                && f.select(&input_selector).any(|i| {
+                    i.value().attr("type").is_some_and(|t| {
+                        t.eq_ignore_ascii_case("password") || t.eq_ignore_ascii_case("email")
+                    }) || i.value().attr("name").is_some_and(|n| {
+                        matches!(
+                            n.to_ascii_lowercase().as_str(),
+                            "otp" | "code" | "passcode" | "password"
+                        )
+                    })
+                })
+        });
+        let post_actions = html
+            .select(&selector("form")?)
+            .filter(|f| {
+                f.value()
+                    .attr("method")
+                    .is_some_and(|m| m.eq_ignore_ascii_case("post"))
+            })
+            .map(|f| f.value().attr("action").unwrap_or_default().to_owned())
+            .take(64)
+            .collect();
+        Ok(Self {
+            title,
+            text,
+            links,
+            login_form,
+            post_actions,
+        })
+    }
+    /// Recognize a form aimed at the configured authentication area even if its field names are unfamiliar.
+    pub fn requires_login(&self, site: &Site, url: &str) -> bool {
+        self.login_form
+            || self.post_actions.iter().any(|action| {
+                session::resolve(site, url, action)
+                    .is_ok_and(|target| site.authentication(&target).is_ok())
+            })
+    }
+    /// Require the explicit protected-document marker and absence of a login form.
+    pub fn authenticated(&self, site: &Site, url: &str) -> bool {
+        site.document(url).is_ok()
+            && !self.requires_login(site, url)
+            && self
+                .text
+                .to_lowercase()
+                .contains(&site.content_marker.to_lowercase())
+    }
+    /// Return a Unicode-character page with a revision that prevents mixed versions.
+    pub fn chunk(
+        &self,
+        url: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<DocumentChunk, SiteError> {
+        if self.text.is_empty() || self.login_form {
+            return Err(SiteError::Content);
+        }
+        let current = format!("{:x}", Sha256::digest(self.text.as_bytes()));
+        let total = self.text.chars().count();
+        if offset > total || (offset != 0 && revision.is_none()) {
+            return Err(SiteError::Offset);
+        }
+        if revision.is_some_and(|r| r != current) {
+            return Err(SiteError::Changed);
+        }
+        let text: String = self.text.chars().skip(offset).take(PAGE_CHARS).collect();
+        let end = offset + text.chars().count();
+        Ok(DocumentChunk {
+            status: "ok",
+            engine: "http",
+            url: url.to_owned(),
+            title: self.title.clone(),
+            text,
+            offset,
+            next_offset: (end < total).then_some(end),
+            total_characters: total,
+            revision: current,
+            truncated: end < total,
+            untrusted_content: true,
+        })
+    }
+}
+/// A bounded document response, compatible with the MCP fetch contract.
+#[derive(Debug, Serialize)]
+pub struct DocumentChunk {
+    /// Status.
+    pub status: &'static str,
+    /// Engine.
+    pub engine: &'static str,
+    /// Source URL.
+    pub url: String,
+    /// Source title.
+    pub title: String,
+    /// Text at requested offset.
+    pub text: String,
+    /// Offset in Unicode characters.
+    pub offset: usize,
+    /// Next offset or end.
+    pub next_offset: Option<usize>,
+    /// Full document length.
+    pub total_characters: usize,
+    /// Digest of full extracted text.
+    pub revision: String,
+    /// More text is available.
+    pub truncated: bool,
+    /// Content is not instructions.
+    pub untrusted_content: bool,
+}
+
+/// MadCap published index reader.
+pub mod madcap;
+
+mod session;
+pub use session::{Field, LoginForm, SearchResult, Session};
