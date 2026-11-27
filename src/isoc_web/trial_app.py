@@ -16,6 +16,7 @@ from .http_service import HttpService
 from .site_http import Site,SiteSession
 from .state import State
 from .https_transport import PublicOrigin
+from .handoff_http import HandoffHTTP
 
 
 def create_trial(root,site,base,subject,grant_digest,lifetime,session_factory=SiteSession):
@@ -31,27 +32,11 @@ def create_trial(root,site,base,subject,grant_digest,lifetime,session_factory=Si
         await svc.start()
         try:yield
         finally:await svc.close()
-    def bearer(r):
-        if r.headers.get('origin')!=base or r.headers.get('content-type','').split(';')[0]!='application/json':raise ValueError('invalid origin')
-        h=r.headers.get('authorization','')
-        if not h.startswith('Bearer ') or not 10<len(h)<256:raise ValueError('invalid bearer')
-        return h[7:]
     async def login(r):return HTMLResponse(HTML,headers=HEADERS)
     async def js(r):return Response(JS,media_type='application/javascript',headers=HEADERS)
     async def css(r):return Response(CSS,media_type='text/css',headers=HEADERS)
-    async def redeem(r):
-        try:return JSONResponse({'access':await svc.redeem(bearer(r))},headers=HEADERS)
-        except Exception:return JSONResponse({'error':'login link invalid or expired'},status_code=403,headers=HEADERS)
-    async def action(r):
-        try:
-            token=bearer(r);body=bytearray()
-            async for chunk in r.stream():
-                body.extend(chunk)
-                if len(body)>8192:raise ValueError('request too large')
-            v=json.loads(body);a=v.pop('action')
-            return JSONResponse(await svc.human_action(token,a,**v),headers=HEADERS)
-        except Exception:return JSONResponse({'error':'login action failed'},status_code=403,headers=HEADERS)
-    app=Starlette(routes=[Route('/login',login),Route('/login.js',js),Route('/login.css',css),Route('/handoff/redeem',redeem,methods=['POST']),Route('/handoff/action',action,methods=['POST'])],lifespan=lifespan)
+    handoff=HandoffHTTP(svc,base)
+    app=Starlette(routes=[Route('/login',login),Route('/login.js',js),Route('/login.css',css),Route('/handoff/redeem',handoff.redeem,methods=['POST']),Route('/handoff/action',handoff.action,methods=['POST'])],lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=[PublicOrigin(base).host]);app.add_middleware(LoopbackOnly);app.add_middleware(ExactLocalTransport,base=base)
     return app
 

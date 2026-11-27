@@ -102,9 +102,10 @@ def test_live_stellar_login_ui_without_email_submission(tmp_path):
                 async with httpx.AsyncClient(verify=context,trust_env=False) as h:
                     async def post(path,token,body):return await h.post(base+path,headers={'Origin':base,'Authorization':'Bearer '+token},json=body)
                     r=await post('/handoff/redeem',link.split('#')[1],{});assert r.status_code==200
-                    access=r.json()['access'];r=await post('/handoff/action',access,{'action':'view'});assert r.status_code==200
+                    assert 'access' not in r.json() and 'HttpOnly' in r.headers['set-cookie'] and 'Secure' in r.headers['set-cookie']
+                    r=await post('/handoff/action','unused',{'action':'view'});assert r.status_code==200
                     assert r.json()['website']==site.origin and [x['name'] for x in r.json()['fields']]==['email']
-                    assert (await post('/handoff/action',access,{'action':'cancel'})).json()['status']=='cancelled'
+                    assert (await post('/handoff/action','unused',{'action':'cancel'})).json()['status']=='cancelled'
                     assert (await call(c,'auth_status',website=site.origin))['status']=='login_required'
     asyncio.run(run())
 

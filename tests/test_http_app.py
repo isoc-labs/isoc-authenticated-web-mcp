@@ -33,6 +33,9 @@ async def login_ui(page,link,email):
     await page.goto(link)
     await page.locator('input[name=email]').fill(email)
     await page.get_by_role('button',name='Continue').click()
+    await page.locator('input[name=code]').wait_for()
+    # Mobile app switch / browser reload must recover OTP step from server.
+    await page.reload()
     await page.locator('input[name=code]').fill('123456')
     await page.get_by_role('button',name='Continue').click()
     await page.get_by_text('Login completed. Return to your AI chat.').wait_for(timeout=10000)

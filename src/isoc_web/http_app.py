@@ -19,15 +19,17 @@ from .site_http import Site,SiteSession
 from .http_service import HttpService,Busy
 from .oauth import OAuthVerifier
 from .https_transport import PublicOrigin
+from .handoff_http import HandoffHTTP
 
 HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ISOC Web login</title><link rel="stylesheet" href="/login.css"><main><h1>Website sign-in</h1><p id="website"></p><p id="status" role="status">Connecting…</p><form id="login"><div id="fields"></div><button type="submit">Continue</button></form><button id="cancel">Cancel</button><p>Your entries go only to the indicated website through this service, not to the AI chat.</p></main><script src="/login.js" defer></script></html>'''
-JS='''const status=document.getElementById('status'),form=document.getElementById('login'),fields=document.getElementById('fields'),site=document.getElementById('website');let access='',busy=false;
-const grant=location.hash.slice(1);history.replaceState(null,'',location.pathname);window.addEventListener('hashchange',()=>{if(location.hash)location.reload()});
-async function post(path,body,token){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify(body),cache:'no-store'});if(!r.ok)throw Error('Request rejected');return r.json()}
-function render(r){fields.replaceChildren();if(r.status==='authenticated'||r.status==='cancelled'){status.textContent=r.status==='authenticated'?'Login completed. Return to your AI chat.':'Cancelled.';form.hidden=true;access='';return;}site.textContent=r.website;status.textContent='Complete the website sign-in.';for(const f of r.fields){const label=document.createElement('label');label.textContent=f.label;const input=document.createElement('input');input.name=f.name;input.type=f.type==='email'?'email':f.type==='password'?'password':'text';input.autocomplete='off';input.required=true;input.maxLength=1024;label.append(input);fields.append(label);}}
-async function act(action,values={}){if(busy||!access)return;busy=true;try{render(await post('/handoff/action',{action,values},access))}catch(e){fields.replaceChildren();form.hidden=true;access='';status.textContent='Sign-in failed or expired. Request a fresh link from your AI.'}finally{busy=false}}
+JS='''const status=document.getElementById('status'),form=document.getElementById('login'),fields=document.getElementById('fields'),site=document.getElementById('website');let busy=false;
+const grant=location.hash.slice(1);window.addEventListener('hashchange',()=>{if(location.hash)location.reload()});
+async function post(path,body,token){const headers={'Content-Type':'application/json'};if(token)headers.Authorization='Bearer '+token;const r=await fetch(path,{method:'POST',headers,body:JSON.stringify(body),cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('Request rejected');return r.json()}
+function render(r){fields.replaceChildren();if(r.status==='authenticated'||r.status==='cancelled'){status.textContent=r.status==='authenticated'?'Login completed. Return to your AI chat.':'Cancelled.';form.hidden=true;return;}form.hidden=false;site.textContent=r.website;status.textContent='Complete the website sign-in.';for(const f of r.fields){const label=document.createElement('label');label.textContent=f.label;const input=document.createElement('input');input.name=f.name;input.type=f.type==='email'?'email':f.type==='password'?'password':'text';input.autocomplete=/^(otp|code|passcode)$/i.test(f.name)?'one-time-code':'off';input.required=true;input.maxLength=1024;label.append(input);fields.append(label);}}
+async function act(action,values={}){if(busy)return;busy=true;try{render(await post('/handoff/action',{action,values}))}catch(e){fields.replaceChildren();form.hidden=true;status.textContent='Sign-in unavailable. Reload this same browser tab to resume, or request a fresh link if expired.'}finally{busy=false}}
 form.addEventListener('submit',e=>{e.preventDefault();if(busy)return;const values=Object.fromEntries(new FormData(form));form.reset();act('submit',values)});document.getElementById('cancel').onclick=()=>act('cancel');
-(async()=>{try{access=(await post('/handoff/redeem',{},grant)).access;await act('view')}catch(e){form.hidden=true;status.textContent='Invalid or expired sign-in link.'}})();'''
+(async()=>{form.hidden=true;try{if(grant){await post('/handoff/redeem',{},grant);history.replaceState(null,'',location.pathname)}await act('view')}catch(e){form.hidden=true;status.textContent='Invalid or expired sign-in link. Request a fresh link.'}})();'''
+
 CSS='''body{font:16px system-ui;background:#f6f7fa;color:#172235;margin:0}main{max-width:480px;margin:5vh auto;padding:24px;background:white;border:1px solid #ddd;border-radius:10px}label{display:block;margin:16px 0}input{display:block;width:100%;box-sizing:border-box;padding:12px;margin-top:6px;border:1px solid #8492a2;border-radius:5px}button{padding:10px 16px;margin:5px 0;border-radius:5px;border:1px solid #194d7b;background:#194d7b;color:white}#website{overflow-wrap:anywhere;font-weight:bold}'''
 
 
@@ -101,24 +103,9 @@ def create_http_app(root,sites,base,session_factory=SiteSession,oauth=None,stagi
     async def script(r):return Response(JS,media_type='application/javascript',headers=HEADERS)
     @mcp.custom_route('/login.css',methods=['GET'])
     async def style(r):return Response(CSS,media_type='text/css',headers=HEADERS)
-    def bearer(r):
-        if r.headers.get('origin')!=base or r.headers.get('content-type','').split(';')[0]!='application/json':raise ValueError('invalid origin')
-        h=r.headers.get('authorization','')
-        if not h.startswith('Bearer ') or not 10<len(h)<256:raise ValueError('invalid bearer')
-        return h[7:]
-    @mcp.custom_route('/handoff/redeem',methods=['POST'])
-    async def redeem(r):
-        try:return JSONResponse({'access':await svc.redeem(bearer(r))},headers=HEADERS)
-        except Exception:return JSONResponse({'error':'login link invalid or unavailable'},status_code=403,headers=HEADERS)
-    @mcp.custom_route('/handoff/action',methods=['POST'])
-    async def action(r):
-        try:
-            token=bearer(r);body=bytearray()
-            async for chunk in r.stream():
-                body.extend(chunk)
-                if len(body)>8192:raise ValueError('request too large')
-            v=json.loads(body);a=v.pop('action');return JSONResponse(await svc.human_action(token,a,**v),headers=HEADERS)
-        except Exception:return JSONResponse({'error':'login action failed'},status_code=403,headers=HEADERS)
+    handoff=HandoffHTTP(svc,base)
+    mcp.custom_route('/handoff/redeem',methods=['POST'])(handoff.redeem)
+    mcp.custom_route('/handoff/action',methods=['POST'])(handoff.action)
     app=mcp.streamable_http_app();original=app.router.lifespan_context
     @asynccontextmanager
     async def lifespan(app):

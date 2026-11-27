@@ -18,6 +18,9 @@ class Login:
     expires:float
 
 
+LOGIN_SESSION_SECONDS=900
+
+
 class Busy(ValueError):pass
 
 
@@ -84,7 +87,7 @@ class HttpService:
             session=self.factory(self.sites[origin]);keep=False
             try:
                 form=await session.begin();access=secrets.token_urlsafe(32)
-                self.logins[State.digest(access)]=Login(subject,origin,session,form,time.monotonic()+300);keep=True
+                self.logins[State.digest(access)]=Login(subject,origin,session,form,time.monotonic()+LOGIN_SESSION_SECONDS);keep=True
                 return access
             finally:
                 if not keep:await session.close()
