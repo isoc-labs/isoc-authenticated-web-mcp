@@ -6,6 +6,7 @@
     "probe_path": "/7.1.xs/Home.htm",
     "document_prefix": "/7.1.xs/",
     "content_marker": "Stellar Cyber",
-    "return_parameter": "rd"
+    "return_parameter": "rd",
+    "search_index": "madcap"
   }
 ]

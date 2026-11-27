@@ -20,6 +20,7 @@ class Site:
     search_path:str|None=None
     search_parameter:str='q'
     return_parameter:str|None=None
+    search_index:str|None=None
 
     def __post_init__(self):
         policy=PublicOrigin(self.origin)
@@ -32,6 +33,7 @@ class Site:
             raise ValueError('explicit authentication and document paths required')
         if self.search_path and not self.search_path.startswith(self.document_prefix):
             raise ValueError('search must be in document scope')
+        if self.search_index not in (None,'madcap') or (self.search_index and self.search_path):raise ValueError('invalid search adapter')
         if not self.search_parameter.isidentifier() or (self.return_parameter and not self.return_parameter.isidentifier()):raise ValueError('invalid site parameter')
 
     @property
@@ -176,10 +178,13 @@ class SiteSession:
         if page is None or self.site.is_auth(actual) or self.login_detected(page,actual):return {'status':'login_required'}
         if not self.site.is_doc(actual):raise NetworkPolicyError('document path required')
         if not page.content.strip():return {'status':'unsupported_rendering','message':'This document requires rendering; external browser fallback is not enabled.'}
-        return {'status':'ok','engine':'http','url':actual,'title':page.heading,'text':page.content[:20000],'untrusted_content':True}
+        return {'status':'ok','engine':'http','url':actual,'title':page.heading,'text':page.content[:20000],'truncated':len(page.content)>20000,'untrusted_content':True}
 
     async def search(self,query):
         if not await self.probe():return {'status':'login_required'}
+        if self.site.search_index=='madcap':
+            from .madcap import search_index
+            return await search_index(self,query)
         if not self.site.search_path:return await self.link_search(query)
         page,url=await self.request(self.site.url(self.site.search_path)+'?'+urlencode({self.site.search_parameter:query}))
         if page is None or self.site.is_auth(url) or self.login_detected(page,url):return {'status':'login_required'}
