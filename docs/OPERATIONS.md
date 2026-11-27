@@ -23,3 +23,9 @@ Login handoff resume: the grant is single-use; after redemption the server sets 
 The original login URL can be restored by a mobile webview: redemption is idempotent only with the matching original live resume cookie, and does not renew expiration. Other cookie jars and mismatched grants remain rejected. Logs record fixed operation/status and cookie presence only, never grant, cookie value, email, OTP or upstream response.
 
 Google account setup is retired; no input credential file was present. The public HTTPS staging launcher now selects accountless mode, never the local development token verifier. Extra callback allowlist is an optional reviewed JSON array of exact HTTPS callbacks via ISOC_EXTRA_CALLBACKS. The accountless provider reuses the private identities.sqlite database so existing stopped-state backup includes connection metadata. Actual external client behavior and new authorization paths remain unqualified.
+
+## Rust candidate (not deployed)
+
+Build using the pinned workspace toolchain and locked dependencies. Launch the qualified `isoc-server` binary with `ISOC_BASE_URL=https://browser.isoc.ooo`, `ISOC_BIND=127.0.0.1:18544`, a new dedicated `ISOC_STATE_DIR`, and an explicit `ISOC_SITES_FILE`. The server listens only on loopback; the existing dedicated HTTPS nginx vhost is the public TLS boundary. The inactive template is `config/nginx-rust-staging.example.conf`. Do not activate the template without candidate qualification and approval. Do not reuse the old Python session directory.
+
+A stopped instance's entire private state directory (OAuth SQLite database and any associated WAL/SHM files, profile key, encrypted profiles) is the backup unit. Keep backups owner-only and do not migrate a profile to a different connection or site. Verify restoration under a separate private state directory and no public ingress.
