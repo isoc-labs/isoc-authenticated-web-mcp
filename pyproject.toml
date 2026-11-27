@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 name = "isoc-authenticated-web-mcp"
 version = "0.1.0.dev0"
 requires-python = ">=3.12"
-dependencies = ["mcp==1.30.0", "playwright==1.65.2", "cryptography==50.0.2", "uvicorn==0.54.0", "httpx==0.29.0"]
+dependencies = ["mcp==1.30.0", "playwright==1.65.2", "cryptography==50.0.2", "uvicorn==0.54.0", "httpx==0.29.0", "httpcore==1.0.9", "certifi==2026.11.20", "PyJWT==2.15.1"]
 [project.optional-dependencies]
 test = ["pytest==9.2.0"]
 [tool.setuptools.packages.find]
