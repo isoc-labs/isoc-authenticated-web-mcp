@@ -1,0 +1,599 @@
+//! Exact-origin HTTP sessions. No browser execution.
+use crate::{DocumentChunk, Link, MAX_BODY, Page, Site, SiteError, madcap};
+use isoc_http::{ClientSettings, build_cookie_client};
+use isoc_net::HttpsOrigin;
+use reqwest::{
+    Client,
+    header::{ACCEPT, CONTENT_TYPE, HeaderValue, LOCATION},
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use url::Url;
+
+const MAX_PROFILE: usize = 256 * 1024;
+const MAX_COOKIES: usize = 128;
+struct Jar {
+    origin: HttpsOrigin,
+    store: Mutex<cookie_store::CookieStore>,
+}
+impl reqwest::cookie::CookieStore for Jar {
+    fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        if self.origin.check(url.as_str()).is_err() {
+            return;
+        }
+        if let Ok(mut store) = self.store.lock() {
+            for header in headers.take(MAX_COOKIES) {
+                if store.iter_any().count() >= MAX_COOKIES {
+                    break;
+                }
+                if let Ok(value) = header.to_str()
+                    && value.len() <= 4096
+                {
+                    let _ = store.parse(value, url);
+                }
+            }
+        }
+    }
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        self.origin.check(url.as_str()).ok()?;
+        let store = self.store.lock().ok()?;
+        let value = store
+            .get_request_values(url)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if value.is_empty() || value.len() > 32 * 1024 {
+            return None;
+        }
+        let mut header = HeaderValue::from_str(&value).ok()?;
+        header.set_sensitive(true);
+        Some(header)
+    }
+}
+/// One site-specific session. The caller must keep it bound to one MCP connection.
+pub struct Session {
+    site: Site,
+    client: Client,
+    jar: Arc<Jar>,
+}
+/// Only non-secret labels and field identifiers are returned to the human login UI.
+#[derive(Clone, Serialize)]
+pub struct Field {
+    /// Form field name.
+    pub name: String,
+    /// HTML input type.
+    pub kind: String,
+    /// Human-facing label.
+    pub label: String,
+}
+/// Server-side login state; never serialize hidden form values to an AI client.
+pub struct LoginForm {
+    target: String,
+    hidden: BTreeMap<String, String>,
+    /// Fields for the human to fill in.
+    pub fields: Vec<Field>,
+}
+/// Native or published-index search results.
+#[derive(Debug, Serialize)]
+pub struct SearchResult {
+    /// "ok" or "partial_search".
+    pub status: &'static str,
+    /// HTTP engine.
+    pub engine: &'static str,
+    /// Search implementation.
+    pub search_mode: &'static str,
+    /// Original document references.
+    pub results: Vec<Link>,
+    /// Number of matched index topics or examined linked pages.
+    pub matched_topic_count: Option<usize>,
+    /// Pages examined for bounded partial search.
+    pub pages_examined: Option<usize>,
+    /// Content is untrusted.
+    pub untrusted_content: bool,
+}
+impl Session {
+    /// Create a session from a connection's decrypted profile, or start empty.
+    pub fn new(site: Site, profile: Option<&[u8]>) -> Result<Self, SiteError> {
+        site.validate()?;
+        let origin = HttpsOrigin::parse(&site.origin).map_err(|_| SiteError::Scope)?;
+        let store = match profile {
+            Some(bytes) if bytes.len() <= MAX_PROFILE => {
+                cookie_store::serde::json::load(bytes).map_err(|_| SiteError::Content)?
+            }
+            Some(_) => return Err(SiteError::Size),
+            None => cookie_store::CookieStore::default(),
+        };
+        if store.iter_any().count() > MAX_COOKIES {
+            return Err(SiteError::Size);
+        }
+        let jar = Arc::new(Jar {
+            origin: origin.clone(),
+            store: Mutex::new(store),
+        });
+        let client = build_cookie_client(&origin, &ClientSettings::default(), Arc::clone(&jar))
+            .map_err(|_| SiteError::Transport)?;
+        Ok(Self { site, client, jar })
+    }
+    /// Export session-only data for immediate encrypted storage by the owner.
+    pub fn profile(&self) -> Result<Vec<u8>, SiteError> {
+        let mut data = Vec::new();
+        let store = self.jar.store.lock().map_err(|_| SiteError::Transport)?;
+        cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, &mut data)
+            .map_err(|_| SiteError::Content)?;
+        if data.len() > MAX_PROFILE {
+            return Err(SiteError::Size);
+        }
+        Ok(data)
+    }
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.site.origin, path)
+    }
+    fn policy(&self, url: &str, login: bool, post: bool) -> Result<(), SiteError> {
+        if post {
+            if login {
+                self.site.authentication(url)?;
+                return Ok(());
+            }
+            return Err(SiteError::Scope);
+        }
+        if self.site.document(url).is_ok() {
+            return Ok(());
+        }
+        let u = self.site.authentication(url)?;
+        if login || u.path() == self.site.login_path {
+            Ok(())
+        } else {
+            Err(SiteError::Scope)
+        }
+    }
+    async fn read_body(mut response: reqwest::Response, max: usize) -> Result<String, SiteError> {
+        let mut bytes = Vec::new();
+        if response.content_length().is_some_and(|n| n > max as u64) {
+            return Err(SiteError::Size);
+        }
+        while let Some(chunk) = response.chunk().await.map_err(|_| SiteError::Transport)? {
+            if bytes.len().saturating_add(chunk.len()) > max {
+                return Err(SiteError::Size);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        String::from_utf8(bytes).map_err(|_| SiteError::Content)
+    }
+    async fn request(
+        &self,
+        mut url: String,
+        login: bool,
+        mut fields: Option<BTreeMap<String, String>>,
+    ) -> Result<(String, String), SiteError> {
+        let operation = async {
+            for _ in 0..=5 {
+                self.policy(&url, login, fields.is_some())?;
+                let request = match fields.as_ref() {
+                    Some(form) => self.client.post(&url).form(form),
+                    None => self.client.get(&url),
+                };
+                let response = request
+                    .header(ACCEPT, "text/html")
+                    .send()
+                    .await
+                    .map_err(|_| SiteError::Transport)?;
+                let status = response.status().as_u16();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if fields.is_some() && matches!(status, 307 | 308) {
+                        return Err(SiteError::Scope);
+                    }
+                    let location = response
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|h| h.to_str().ok())
+                        .ok_or(SiteError::Content)?;
+                    let target = resolve(&self.site, &url, location)?;
+                    self.policy(&target, login, false)?;
+                    url = target;
+                    fields = None;
+                    continue;
+                }
+                if matches!(status, 401 | 403) {
+                    return Err(SiteError::LoginRequired);
+                }
+                if status != 200 {
+                    return Err(SiteError::Transport);
+                }
+                if !response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+                {
+                    return Err(SiteError::Content);
+                }
+                return Ok((Self::read_body(response, MAX_BODY).await?, url));
+            }
+            Err(SiteError::Scope)
+        };
+        tokio::time::timeout(Duration::from_secs(20), operation)
+            .await
+            .map_err(|_| SiteError::Transport)?
+    }
+    /// Test the protected page; denial or a login form means reauthentication is required.
+    pub async fn probe(&self) -> Result<bool, SiteError> {
+        match self
+            .request(self.url(&self.site.probe_path), false, None)
+            .await
+        {
+            Ok((body, url)) => Ok(Page::parse(&body)?.authenticated(&self.site, &url)),
+            Err(SiteError::LoginRequired) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    /// Begin the human HTTP authentication workflow. No credentials are requested from the AI.
+    pub async fn begin(&self) -> Result<LoginForm, SiteError> {
+        let mut url = self.site.authentication(&self.url(&self.site.login_path))?;
+        if let Some(parameter) = &self.site.return_parameter {
+            url.query_pairs_mut()
+                .append_pair(parameter, &self.site.probe_path);
+        }
+        let (body, url) = self.request(url.to_string(), true, None).await?;
+        login_form(&self.site, &url, &body)
+    }
+    /// Submit the current one-use form on behalf of the human. The core owns the grant lifecycle.
+    pub async fn submit(
+        &self,
+        form: LoginForm,
+        values: BTreeMap<String, String>,
+    ) -> Result<Option<LoginForm>, SiteError> {
+        if values.len() != form.fields.len()
+            || form.fields.iter().any(|f| {
+                !values
+                    .get(&f.name)
+                    .is_some_and(|v| !v.is_empty() && v.len() <= 1024)
+            })
+        {
+            return Err(SiteError::Content);
+        }
+        let mut data = form.hidden;
+        data.extend(values);
+        let (body, url) = self.request(form.target, true, Some(data)).await?;
+        if Page::parse(&body)?.authenticated(&self.site, &url) && self.probe().await? {
+            return Ok(None);
+        }
+        Ok(Some(login_form(&self.site, &url, &body)?))
+    }
+    /// Read one protected document with revision-checked continuation.
+    pub async fn fetch(
+        &self,
+        url: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<DocumentChunk, SiteError> {
+        self.site.document(url)?;
+        if !self.probe().await? {
+            return Err(SiteError::LoginRequired);
+        }
+        let (body, actual) = self.request(url.to_owned(), false, None).await?;
+        if self.site.authentication(&actual).is_ok() {
+            return Err(SiteError::LoginRequired);
+        }
+        let p = Page::parse(&body)?;
+        if p.requires_login(&self.site, &actual) {
+            return Err(SiteError::LoginRequired);
+        }
+        p.chunk(&actual, offset, revision)
+    }
+    async fn asset(&self, name: &str) -> Result<String, SiteError> {
+        let url = self.url(&format!("{}Data/{name}", self.site.document_prefix));
+        self.site.document(&url)?;
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|_| SiteError::Transport)?;
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
+            return Err(SiteError::LoginRequired);
+        }
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .ok_or(SiteError::Content)?;
+            let target = resolve(&self.site, &url, location)?;
+            if self.site.authentication(&target).is_ok() {
+                return Err(SiteError::LoginRequired);
+            }
+            return Err(SiteError::Scope);
+        }
+        if status != 200
+            || !response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("javascript"))
+        {
+            return Err(SiteError::Content);
+        }
+        Self::read_body(response, madcap::MAX_ASSET).await
+    }
+    /// Search the configured HTTP site. Partial linked-page searches are explicitly labeled.
+    pub async fn search(&self, query: &str) -> Result<SearchResult, SiteError> {
+        if query.trim().is_empty() || query.len() > 1024 {
+            return Err(SiteError::Content);
+        }
+        if !self.probe().await? {
+            return Err(SiteError::LoginRequired);
+        }
+        tokio::time::timeout(Duration::from_secs(30), self.search_inner(query))
+            .await
+            .map_err(|_| SiteError::Transport)?
+    }
+    async fn search_inner(&self, query: &str) -> Result<SearchResult, SiteError> {
+        let mut result = SearchResult {
+            status: "ok",
+            engine: "http",
+            search_mode: "native",
+            results: Vec::new(),
+            matched_topic_count: None,
+            pages_examined: None,
+            untrusted_content: true,
+        };
+        if self.site.search_index.as_deref() == Some("madcap") {
+            let meta_text = self.asset("Search.js").await?;
+            let meta = madcap::Metadata::parse(&meta_text)?;
+            let mut search = madcap::Search::new(query)?;
+            search.budget(&meta_text)?;
+            for start in (0..meta.stem_chunks).step_by(4) {
+                let names: Vec<_> = (start..(start + 4).min(meta.stem_chunks))
+                    .map(|n| format!("SearchStem_Chunk{n}.js"))
+                    .collect();
+                let batch =
+                    futures_util::future::join_all(names.iter().map(|n| self.asset(n))).await;
+                for body in batch {
+                    search.add_stem(&body?)?;
+                }
+            }
+            let mut topics = Vec::new();
+            let mut count = 0;
+            let matches: Vec<_> = search.matches(&meta).into_iter().collect();
+            for group in matches.chunks(4) {
+                let names: Vec<_> = group
+                    .iter()
+                    .map(|(n, _)| format!("SearchTopic_Chunk{n}.js"))
+                    .collect();
+                let batch =
+                    futures_util::future::join_all(names.iter().map(|n| self.asset(n))).await;
+                for ((n, ids), body) in group.iter().zip(batch) {
+                    count += ids.len();
+                    topics.extend(search.topics(&self.site, *n, ids, &body?)?);
+                }
+            }
+            result.search_mode = "madcap_exact_word_and";
+            result.matched_topic_count = Some(count);
+            result.results = madcap::ranked(topics);
+        } else if let Some(path) = &self.site.search_path {
+            let mut url = self.site.document(&self.url(path))?;
+            url.query_pairs_mut()
+                .append_pair(&self.site.search_parameter, query);
+            let (body, actual) = self.request(url.to_string(), false, None).await?;
+            let page = Page::parse(&body)?;
+            if page.requires_login(&self.site, &actual) || self.site.authentication(&actual).is_ok()
+            {
+                return Err(SiteError::LoginRequired);
+            }
+            let mut seen = BTreeSet::new();
+            for link in page.links {
+                if let Ok(url) = self.site.document_link(&actual, &link.url)
+                    && !link.title.is_empty()
+                    && seen.insert(url.to_string())
+                {
+                    result.results.push(Link {
+                        url: url.to_string(),
+                        title: link.title.chars().take(300).collect(),
+                    });
+                    if result.results.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            result.status = "partial_search";
+            result.search_mode = "linked_pages";
+            let terms: Vec<_> = query
+                .to_lowercase()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            let mut queue = VecDeque::from([self.url(&self.site.probe_path)]);
+            let mut seen = BTreeSet::new();
+            while let Some(url) = queue.pop_front() {
+                if seen.len() >= 12 {
+                    break;
+                }
+                if !seen.insert(url.clone()) {
+                    continue;
+                }
+                let (body, actual) = self.request(url, false, None).await?;
+                let page = Page::parse(&body)?;
+                if page.requires_login(&self.site, &actual)
+                    || self.site.authentication(&actual).is_ok()
+                {
+                    return Err(SiteError::LoginRequired);
+                }
+                let text = page.text.to_lowercase();
+                if terms.iter().all(|term| text.contains(term)) {
+                    result.results.push(Link {
+                        url: actual.clone(),
+                        title: page.title.chars().take(300).collect(),
+                    });
+                }
+                for link in page.links {
+                    if let Ok(target) = self.site.document_link(&actual, &link.url) {
+                        let path = target.path().to_ascii_lowercase();
+                        let u = target.to_string();
+                        if target.query().is_none()
+                            && (path.ends_with(".htm") || path.ends_with(".html"))
+                            && !seen.contains(&u)
+                            && !queue.contains(&u)
+                            && queue.len() < 24
+                        {
+                            queue.push_back(u);
+                        }
+                    }
+                }
+            }
+            result.pages_examined = Some(seen.len());
+        }
+        Ok(result)
+    }
+}
+pub(crate) fn resolve(site: &Site, base: &str, location: &str) -> Result<String, SiteError> {
+    let origin = HttpsOrigin::parse(&site.origin).map_err(|_| SiteError::Scope)?;
+    if location.starts_with("https://") {
+        origin.check(location).map_err(|_| SiteError::Scope)?;
+    }
+    if location.starts_with("//")
+        || location.contains('\\')
+        || location.chars().any(char::is_control)
+        || location.contains('#')
+    {
+        return Err(SiteError::Scope);
+    }
+    let target = Url::parse(base)
+        .and_then(|b| b.join(location))
+        .map_err(|_| SiteError::Scope)?;
+    origin
+        .check(target.as_str())
+        .map_err(|_| SiteError::Scope)?;
+    Ok(target.to_string())
+}
+fn login_form(site: &Site, url: &str, body: &str) -> Result<LoginForm, SiteError> {
+    site.authentication(url)?;
+    let html = scraper::Html::parse_document(body);
+    let forms = crate::selector("form")?;
+    let inputs = crate::selector("input")?;
+    let mut found = None;
+    for form in html.select(&forms) {
+        if !form
+            .value()
+            .attr("method")
+            .is_some_and(|v| v.eq_ignore_ascii_case("post"))
+        {
+            continue;
+        }
+        let target = resolve(site, url, form.value().attr("action").unwrap_or(url))?;
+        if site.authentication(&target).is_err() {
+            continue;
+        }
+        let mut hidden = BTreeMap::new();
+        let mut fields = Vec::<Field>::new();
+        let mut names = BTreeSet::new();
+        for i in form.select(&inputs) {
+            if i.value().attr("disabled").is_some() {
+                continue;
+            }
+            let Some(name) = i.value().attr("name").filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let kind = i
+                .value()
+                .attr("type")
+                .unwrap_or("text")
+                .to_ascii_lowercase();
+            if matches!(kind.as_str(), "submit" | "button" | "reset") {
+                continue;
+            }
+            if name.len() > 128 || !names.insert(name.to_owned()) {
+                return Err(SiteError::Content);
+            }
+            match kind.as_str() {
+                "hidden" => {
+                    let v = i.value().attr("value").unwrap_or_default();
+                    if v.len() > 4096 {
+                        return Err(SiteError::Size);
+                    }
+                    hidden.insert(name.to_owned(), v.to_owned());
+                }
+                "text" | "email" | "password" | "number" | "tel" => fields.push(Field {
+                    name: name.to_owned(),
+                    kind,
+                    label: i
+                        .value()
+                        .attr("placeholder")
+                        .or_else(|| i.value().attr("aria-label"))
+                        .unwrap_or(name)
+                        .chars()
+                        .take(100)
+                        .collect(),
+                }),
+                _ => return Err(SiteError::Content),
+            }
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        if found.is_some() || fields.len() > 8 || hidden.len() > 32 {
+            return Err(SiteError::Content);
+        }
+        found = Some(LoginForm {
+            target,
+            hidden,
+            fields,
+        });
+    }
+    found.ok_or(SiteError::Content)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use reqwest::cookie::CookieStore as _;
+    fn site() -> Site {
+        serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap()
+    }
+    #[test]
+    fn human_form_only_exposes_labels() {
+        let s = site();
+        let f=login_form(&s,"https://docs.example.com/auth/login",r#"<form method="POST" action="/auth/start"><input name="csrf" type="hidden" value="synthetic-hidden"><input name="email" type="email" placeholder="Email"></form>"#).unwrap();
+        let visible = serde_json::to_string(&f.fields).unwrap();
+        assert!(visible.contains("Email") && !visible.contains("synthetic-hidden"));
+        assert_eq!(f.target, "https://docs.example.com/auth/start");
+        assert_eq!(f.hidden.get("csrf").unwrap(), "synthetic-hidden");
+        for action in [
+            "https://other.example.com/auth/start",
+            "/docs/home.htm",
+            "//docs.example.com/auth/start",
+        ] {
+            let html = format!("<form method='post' action='{action}'><input name='email'></form>");
+            assert!(login_form(&s, "https://docs.example.com/auth/login", &html).is_err());
+        }
+    }
+    #[test]
+    fn scoped_cookie_roundtrip() {
+        let session = Session::new(site(), None).unwrap();
+        let url = Url::parse("https://docs.example.com/docs/home.htm").unwrap();
+        let other = Url::parse("https://other.example.com/docs/home.htm").unwrap();
+        let input = HeaderValue::from_static("fixture=alice; Path=/; Secure; HttpOnly");
+        session.jar.set_cookies(&mut [&input].into_iter(), &url);
+        assert_eq!(session.jar.cookies(&url).unwrap(), "fixture=alice");
+        assert!(session.jar.cookies(&other).is_none());
+        let restored = Session::new(site(), Some(&session.profile().unwrap())).unwrap();
+        assert_eq!(restored.jar.cookies(&url).unwrap(), "fixture=alice");
+        assert!(
+            Session::new(site(), None)
+                .unwrap()
+                .jar
+                .cookies(&url)
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "session_fixture.rs"]
+mod fixture;

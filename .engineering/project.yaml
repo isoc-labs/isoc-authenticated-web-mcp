@@ -5,16 +5,17 @@ engineering_system:
   mode: adopted
   baseline: 58c2aef219f30a3da8ab75a2f14b2578507d81f9
   ci_mode: shared
-  native_ci_workflows: []
+  native_ci_workflows:
+  - .github/workflows/rust.yml
   merge_gate_status: unknown
 project:
   name: isoc-authenticated-web-mcp
-  type: python-service
-  maturity: experimental
+  type: rust-service
+  maturity: development
   user_facing: true
   primary_user_surface: mixed
 domains:
-- core
+- rust
 platforms:
 - github-actions
 - linux
@@ -25,8 +26,8 @@ operations:
   persistent_state: true
   runbook_paths:
   - docs/OPERATIONS.md
-  health_command: ''
-  backup_command: python -m isoc_web.backup STOPPED_PRIVATE_STATE NEW_PRIVATE_BACKUP
-  restore_test_command: python -m pytest -q tests/test_state.py -k offline_backup_and_restore
+  health_command: curl --fail --silent https://browser.isoc.ooo/health
+  backup_command: bash scripts/state-backup.sh STOPPED_STATE NEW_BACKUP
+  restore_test_command: cargo test -p isoc-server --locked --test mcp offline_backup_restores_synthetic_connection_and_profile
   upgrade_command: ''
   rollback_command: ''
