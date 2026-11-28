@@ -22,3 +22,10 @@ Next action: qualify the final Rust-only candidate, prepare and verify the devel
 - [x] Implement structured document extraction, bounded metadata/body ranking and Rust implementation label; focused extraction, ranking, fallback, authentication and concurrency regression tests pass.
 - [ ] Exact-candidate full regression, CI, release build, live development acceptance against the same real Stellar queries and production-quality gates.
 - [ ] Final user acceptance (including remaining second authorized site and real authentication lifecycle) and formal release.
+
+
+## Authenticated files (active)
+- [x] Owner requested extension; design and public contract recorded.
+- [x] Implement typed source retrieval, HTML assets, MCP binary content and protected download.
+- [ ] Exact-candidate deterministic regression and independent review, client file-to-document E2E, CI. A prior development iteration passed integrated protocol/file reassembly and actual authoring (1280x720 PNG, 542863 bytes, SHA-256 6e19cc394729b62a5d3a6de15d3d72b344f48d4608c953ac3f25fcc06abe95eb, Word and PowerPoint embedded media identical).
+- [ ] Actual AI client file acquisition and document-authoring evidence; update public guide.

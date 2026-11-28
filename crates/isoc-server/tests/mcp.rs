@@ -18,6 +18,9 @@ const HOST: &str = "browser.example.com";
 const RES: &str = "https://browser.example.com/mcp";
 const SITE: &str = "https://docs.example.com";
 fn token(p: &Provider) -> String {
+    token_with_client(p).1
+}
+fn token_with_client(p: &Provider) -> (String, String) {
     let cb = "https://chatgpt.com/connector/oauth/test";
     let c = p.register_client(&[cb.to_owned()]).unwrap();
     let verifier = "b".repeat(64);
@@ -43,15 +46,18 @@ fn token(p: &Provider) -> String {
         .split('&')
         .find_map(|v| v.strip_prefix("code="))
         .unwrap();
-    p.exchange_code(&CodeExchange {
-        client_id: c.client_id,
-        code: code.into(),
-        redirect_uri: cb.into(),
-        code_verifier: verifier,
-        resource: Some(RES.into()),
-    })
-    .unwrap()
-    .access_token
+    let client_id = c.client_id.clone();
+    let access = p
+        .exchange_code(&CodeExchange {
+            client_id: c.client_id,
+            code: code.into(),
+            redirect_uri: cb.into(),
+            code_verifier: verifier,
+            resource: Some(RES.into()),
+        })
+        .unwrap()
+        .access_token;
+    (client_id, access)
 }
 fn fixture() -> (Router, Arc<Provider>, tempfile::TempDir) {
     let clock = Arc::new(SystemClock);
@@ -102,7 +108,9 @@ async fn post(
         .await
         .unwrap();
     let status = response.status();
-    let data = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+    let data = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
 }
 #[tokio::test]
@@ -334,5 +342,330 @@ fn offline_backup_restores_synthetic_connection_and_profile() {
         !run("state-restore.sh", &backup, &dir.path().join("tampered"))
             .status
             .success()
+    );
+}
+
+/// Independent protocol consumer: decode the actual MCP result, do not access a server buffer.
+#[tokio::test]
+async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
+    use base64::engine::general_purpose::STANDARD;
+    let clock = Arc::new(SystemClock);
+    let provider = Arc::new(Provider::open(None, Config::new(BASE, RES), clock.clone()).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = Arc::new(ProfileStore::open(dir.path(), StoreKey::from_bytes([8; 32])).unwrap());
+    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+    let tls = Arc::new(isoc_site::Fixture::start().await);
+    let core = Arc::new(
+        Service::new(
+            provider.clone(),
+            profiles,
+            clock.clone(),
+            BASE.into(),
+            vec![site],
+        )
+        .unwrap()
+        .with_test_fixture(tls.clone()),
+    );
+    let app = isoc_server::router(core, provider.clone(), clock);
+    let (client_id, a) = token_with_client(&provider);
+    let b = token(&provider);
+    let invoke = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let rpc =
+        |method: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":method,"params":args});
+    let (_,init)=post(&app,"/mcp",HOST,Some(&a),None,rpc("initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"file-e2e","version":"1"}}))).await;
+    assert!(init.pointer("/result/capabilities/resources").is_some());
+    let (_, grant) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke("authenticate", json!({"website":SITE})),
+    )
+    .await;
+    let link = grant
+        .pointer("/result/structuredContent/login_url")
+        .and_then(Value::as_str)
+        .unwrap();
+    let grant = link.split_once('#').unwrap().1;
+    async fn handoff(
+        app: &Router,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+    ) -> (StatusCode, Value, Option<String>) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", HOST)
+            .header("origin", BASE)
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(str::to_owned);
+        let data = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&data).unwrap(), cookie)
+    }
+    let (status, form, cookie) =
+        handoff(&app, "/handoff/redeem", json!({"grant":grant}), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(form.get("status"), Some(&json!("in_progress")));
+    let cookie = cookie.unwrap();
+    let (status, form, _) = handoff(
+        &app,
+        "/handoff/action",
+        json!({"action":"submit","values":{"email":"fixture@example.com"}}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(form.get("status"), Some(&json!("in_progress")));
+    let (status, form, _) = handoff(
+        &app,
+        "/handoff/action",
+        json!({"action":"submit","values":{"code":"123456"}}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(form.get("status"), Some(&json!("authenticated")));
+    let url = format!("{SITE}/docs/topic.htm");
+    let (_, html) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke("fetch", json!({"url":url})),
+    )
+    .await;
+    let h = html.pointer("/result/structuredContent").unwrap();
+    assert_eq!(h.get("status"), Some(&json!("ok")));
+    assert!(
+        h.get("text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("Azure vTAP test fixture")
+    );
+    assert_eq!(h.get("assets").and_then(Value::as_array).unwrap().len(), 2);
+    let mut image_path = String::new();
+    let mut image_resource = String::new();
+    let mut original_digest = String::new();
+    for (name,mime,expected) in [
+        ("small.png","image/png",include_bytes!("../../isoc-site/tests/fixtures/small.png").as_slice()),
+        ("photo.jpeg","image/jpeg",include_bytes!("../../isoc-site/tests/fixtures/photo.jpeg").as_slice()),
+        ("animation.gif","image/gif",include_bytes!("../../isoc-site/tests/fixtures/animation.gif").as_slice()),
+        ("photo.webp","image/webp",include_bytes!("../../isoc-site/tests/fixtures/photo.webp").as_slice()),
+        ("vector.svg","image/svg+xml",b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16'/></svg>".as_slice()),
+        ("manual.pdf","application/pdf",include_bytes!("../../isoc-site/tests/fixtures/manual.pdf").as_slice()),
+        ("diagram.png","image/png",include_bytes!("../../isoc-site/tests/fixtures/diagram.png").as_slice()),
+    ] {
+        let url=format!("{SITE}/docs/{name}");
+        let mut offset=0;
+        let mut bytes=Vec::new();
+        let digest=format!("{:x}",Sha256::digest(expected));
+        loop {
+            let (_,wire)=post(&app,"/mcp",HOST,Some(&a),None,invoke("fetch",json!({"url":url,"offset":offset,"revision":if offset==0{None}else{Some(&digest)}}))).await;
+            let meta=wire.pointer("/result/structuredContent").unwrap();
+            assert_eq!(meta.get("status"),Some(&json!("ok")),"{name}: {meta}");
+            assert_eq!(meta.get("mime_type"),Some(&json!(mime)));
+            assert_eq!(meta.get("sha256"),Some(&json!(digest)));
+            assert_eq!(meta.get("offset"),Some(&json!(offset)));
+            assert_eq!(meta.get("total_bytes"),Some(&json!(expected.len())));
+            let items=wire.pointer("/result/content").and_then(Value::as_array).unwrap();
+            let payload=items.iter().find_map(|item| {
+                if item.get("type")==Some(&json!("image")) {item.get("data").and_then(Value::as_str)}
+                else {item.pointer("/resource/blob").and_then(Value::as_str)}
+            }).unwrap();
+            let chunk=STANDARD.decode(payload).unwrap();
+            assert_eq!(meta.get("chunk_sha256"),Some(&json!(format!("{:x}",Sha256::digest(&chunk)))));
+            assert_eq!(meta.get("chunk_bytes"),Some(&json!(chunk.len())));
+            let uri=meta.get("resource_uri").and_then(Value::as_str).unwrap();
+            let (_,resource)=post(&app,"/mcp",HOST,Some(&a),None,rpc("resources/read",json!({"uri":uri}))).await;
+            assert_eq!(STANDARD.decode(resource.pointer("/result/contents/0/blob").and_then(Value::as_str).unwrap()).unwrap(),chunk);
+            bytes.extend_from_slice(&chunk);
+            if name=="diagram.png" && offset==0 {
+                image_path=meta.get("download_url").and_then(Value::as_str).unwrap().strip_prefix(BASE).unwrap().to_owned();
+                image_resource=uri.to_owned();
+                original_digest=digest.clone();
+            }
+            if let Some(next)=meta.get("next_offset").and_then(Value::as_u64) {
+                offset=usize::try_from(next).unwrap(); assert_eq!(offset,bytes.len());
+            } else {break;}
+        }
+        assert_eq!(bytes,expected,"{name} changed");
+        assert_eq!(format!("{:x}",Sha256::digest(&bytes)),digest);
+        if name=="diagram.png" {
+            // The client writes ONLY the reconstructed bytes, never the server fixture.
+            if let Ok(out)=std::env::var("ISOC_TEST_CLIENT_FILE") {
+                std::fs::write(out,&bytes).unwrap();
+            }
+        }
+    }
+    async fn get(
+        app: &Router,
+        path: &str,
+        token: Option<&str>,
+        range: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", HOST);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), isoc_site::MAX_FILE)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+    let expected = include_bytes!("../../isoc-site/tests/fixtures/diagram.png");
+    let (status, headers, body) = get(&app, &image_path, Some(&a), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("x-content-sha256").unwrap(), &original_digest);
+    assert_eq!(headers.get("content-type").unwrap(), "image/png");
+    assert!(
+        headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(body, expected);
+    let (status, headers, first) = get(&app, &image_path, Some(&a), Some("bytes=0-262143")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        headers.get("content-range").unwrap(),
+        &format!("bytes 0-262143/{}", expected.len())
+    );
+    let (status, _, last) = get(&app, &image_path, Some(&a), Some("bytes=262144-")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!([first, last].concat(), expected);
+    assert_eq!(
+        get(&app, &image_path, Some(&a), Some("bytes=9999999-"))
+            .await
+            .0,
+        StatusCode::RANGE_NOT_SATISFIABLE
+    );
+    assert_eq!(
+        get(&app, &image_path, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&app, &image_path, Some(&b), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, denied) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&b),
+        None,
+        rpc("resources/read", json!({"uri":image_resource})),
+    )
+    .await;
+    assert!(denied.get("error").is_some());
+    let (_, wrong) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke(
+            "fetch",
+            json!({"url":format!("{SITE}/docs/diagram.png"),"offset":1,"revision":"0".repeat(64)}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        wrong.pointer("/result/structuredContent/status"),
+        Some(&json!("document_changed"))
+    );
+    let (_, denied_file) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke("fetch", json!({"url":format!("{SITE}/docs/denied.pdf")})),
+    )
+    .await;
+    assert_eq!(
+        denied_file.pointer("/result/structuredContent/status"),
+        Some(&json!("access_denied"))
+    );
+    let (_, still_authenticated) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke("auth_status", json!({"website":SITE})),
+    )
+    .await;
+    assert_eq!(
+        still_authenticated.pointer("/result/structuredContent/status"),
+        Some(&json!("authenticated"))
+    );
+    let (_, loggedout) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke("logout", json!({"website":SITE})),
+    )
+    .await;
+    assert_eq!(
+        loggedout.pointer("/result/structuredContent/status"),
+        Some(&json!("logged_out"))
+    );
+    assert_eq!(
+        get(&app, &image_path, Some(&a), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let revoke = Request::builder()
+        .method("POST")
+        .uri("/revoke")
+        .header("host", HOST)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("client_id={client_id}&token={a}")))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(revoke).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&app, &image_path, Some(&a), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    println!(
+        "PASS authenticated HTTPS source → MCP wire image/resource → original file; range reassembly; unauthorized, independent connection, revision and logout rejection"
     );
 }

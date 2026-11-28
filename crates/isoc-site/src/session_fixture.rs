@@ -16,7 +16,8 @@ use std::{
 };
 use tokio_rustls::TlsAcceptor;
 
-struct Fixture {
+/// Isolated loopback-only HTTPS site for debug integration tests.
+pub struct Fixture {
     addr: SocketAddr,
     cert: reqwest::Certificate,
     expired: Arc<AtomicBool>,
@@ -114,9 +115,106 @@ async fn handle(
         ("GET", "/docs/topic.htm") => response(
             200,
             "text/html",
-            "<title>Azure vTAP</title><main>Azure vTAP test fixture 한글</main>",
+            "<title>Azure vTAP</title><main>Azure vTAP test fixture 한글<img src='diagram.png' alt='Network diagram'><a href='manual.pdf'>Manual</a><img src='https://outside.example.com/docs/out.png'><img src='/auth/secret.png'></main>",
             &[],
         ),
+        ("GET", "/docs/diagram.png") => Response::builder()
+            .status(200)
+            .header("content-type", "image/png")
+            .header(
+                "content-disposition",
+                "attachment; filename*=UTF-8''network%20diagram.png",
+            )
+            .header("etag", "fixture-v1")
+            .header("last-modified", "Sat, 28 Nov 2026 00:00:00 GMT")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/diagram.png"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/small.png") => Response::builder()
+            .status(200)
+            .header("content-type", "image/png")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/small.png"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/vector.svg") => response(
+            200,
+            "image/svg+xml",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16'/></svg>",
+            &[],
+        ),
+        ("GET", "/docs/photo.jpeg") => Response::builder()
+            .status(200)
+            .header("content-type", "image/jpeg")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/photo.jpeg"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/animation.gif") => Response::builder()
+            .status(200)
+            .header("content-type", "image/gif")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/animation.gif"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/photo.webp") => Response::builder()
+            .status(200)
+            .header("content-type", "image/webp")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/photo.webp"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/manual.pdf") => Response::builder()
+            .status(200)
+            .header("content-type", "application/pdf")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/manual.pdf"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/download") => Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .header("content-disposition", "attachment; filename=manual.pdf")
+            .body(Full::new(Bytes::from_static(include_bytes!(
+                "../tests/fixtures/manual.pdf"
+            ))))
+            .unwrap(),
+        ("GET", "/docs/image-only.htm") => response(
+            200,
+            "text/html",
+            "<title>Diagram</title><main><img src='diagram.png'></main>",
+            &[],
+        ),
+        ("GET", "/docs/big.pdf") => {
+            let mut b = b"%PDF-1.7\n".to_vec();
+            b.resize(crate::MAX_INLINE + 73, b'X');
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/pdf")
+                .body(Full::new(Bytes::from(b)))
+                .unwrap()
+        }
+        ("GET", "/docs/oversize.pdf") => {
+            let mut b = b"%PDF-1.7\n".to_vec();
+            b.resize(crate::MAX_FILE + 1, b'X');
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/pdf")
+                .body(Full::new(Bytes::from(b)))
+                .unwrap()
+        }
+        ("GET", "/docs/denied.pdf") => response(403, "text/html", "Forbidden file", &[]),
+        ("GET", "/docs/fake.png") => response(200, "image/png", "<html>not a PNG</html>", &[]),
+        ("GET", "/docs/redirect.png") => response(
+            302,
+            "text/html",
+            "",
+            &[("location", "https://outside.example.com/docs/a.png")],
+        ),
+        ("GET", "/docs/login-image.png") => {
+            response(302, "text/html", "", &[("location", "/auth/login")])
+        }
         ("GET", "/docs/a-generic.htm") => response(
             200,
             "text/html",
@@ -158,7 +256,8 @@ async fn handle(
     Ok(r)
 }
 impl Fixture {
-    async fn start() -> Self {
+    /// Launch a fixed synthetic HTTPS site.
+    pub async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Test certificate only, never trust it in the product.
         let output = Command::new("openssl")
@@ -249,11 +348,21 @@ impl Fixture {
             _dir: dir,
         }
     }
+    #[cfg(test)]
     fn session(&self, profile: Option<&[u8]>) -> Session {
         let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
         self.configured_session(site, profile)
     }
-    fn configured_session(&self, site: Site, profile: Option<&[u8]>) -> Session {
+    /// Expire all synthetic site sessions.
+    pub fn expire(&self) {
+        self.expired.store(true, Ordering::SeqCst);
+    }
+    /// Construct a fixture-only session for the two fixed test hostnames.
+    pub fn configured_session(&self, site: Site, profile: Option<&[u8]>) -> Session {
+        assert!(matches!(
+            site.origin.as_str(),
+            "https://docs.example.com" | "https://kb.example.com"
+        ));
         let host = Url::parse(&site.origin)
             .unwrap()
             .host_str()
@@ -313,7 +422,7 @@ async fn actual_https_form_otp_index_fetch_and_expiry() {
     drop(a);
     let restored = fixture.session(Some(&profile));
     assert!(restored.probe().await.unwrap());
-    fixture.expired.store(true, Ordering::SeqCst);
+    fixture.expire();
     assert!(!restored.probe().await.unwrap());
     assert!(matches!(
         restored.search("Azure").await,
@@ -461,4 +570,138 @@ async fn body_ranking_promotes_relevant_content_and_fallback_keeps_results() {
     assert_eq!(r.ranking_mode, "metadata_only_body_incomplete");
     assert_eq!(r.results.len(), 1);
     assert!(session.probe().await.unwrap());
+}
+
+#[tokio::test]
+#[allow(clippy::panic)]
+async fn authenticated_binary_download_discovery_revision_and_limits() {
+    use crate::Fetched;
+    use sha2::Digest;
+    let fixture = Fixture::start().await;
+    let a = fixture.session(None);
+    let b = fixture.session(None);
+    let image = "https://docs.example.com/docs/diagram.png";
+    assert!(matches!(
+        b.fetch_content(image, 0, None).await,
+        Err(SiteError::LoginRequired)
+    ));
+    let f = a.begin().await.unwrap();
+    let f = a
+        .submit(
+            f,
+            BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        a.submit(f, BTreeMap::from([("code".into(), "123456".into())]))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let page = a
+        .fetch("https://docs.example.com/docs/topic.htm", 0, None)
+        .await
+        .unwrap();
+    assert_eq!(page.assets.len(), 2);
+    assert!(
+        page.assets
+            .iter()
+            .any(|r| r.url == image && r.kind == "image")
+    );
+    assert!(
+        page.assets
+            .iter()
+            .any(|r| r.url.ends_with("/manual.pdf") && r.kind == "attachment")
+    );
+    let Fetched::File(file) = a.fetch_content(image, 0, None).await.unwrap() else {
+        panic!("expected file")
+    };
+    assert_eq!(file.bytes, include_bytes!("../tests/fixtures/diagram.png"));
+    assert_eq!(
+        file.sha256,
+        format!("{:x}", sha2::Sha256::digest(&file.bytes))
+    );
+    assert_eq!(file.source_filename, "network diagram.png");
+    assert_eq!(file.dimensions, Some((1280, 720)));
+    assert_eq!(file.filename, "network_diagram.png");
+    assert_eq!(file.source_etag.as_deref(), Some("fixture-v1"));
+    drop(file);
+    let big = "https://docs.example.com/docs/big.pdf";
+    let Fetched::File(file) = a.fetch_content(big, 0, None).await.unwrap() else {
+        panic!("expected file")
+    };
+    let digest = file.sha256.clone();
+    let full = file.bytes.clone();
+    drop(file);
+    let Fetched::File(next) = a
+        .fetch_content(big, crate::MAX_INLINE, Some(&digest))
+        .await
+        .unwrap()
+    else {
+        panic!("expected file")
+    };
+    assert_eq!(next.bytes, full);
+    drop(next);
+    assert!(matches!(
+        a.fetch_content(big, crate::MAX_INLINE, None).await,
+        Err(SiteError::Offset)
+    ));
+    assert!(matches!(
+        a.fetch_content(big, crate::MAX_INLINE, Some(&"0".repeat(64)))
+            .await,
+        Err(SiteError::Changed)
+    ));
+    for (path, expected) in [
+        ("oversize.pdf", SiteError::Size),
+        ("fake.png", SiteError::Content),
+        ("denied.pdf", SiteError::AccessDenied),
+        ("redirect.png", SiteError::Scope),
+        ("login-image.png", SiteError::LoginRequired),
+    ] {
+        let result = a
+            .fetch_content(&format!("https://docs.example.com/docs/{path}"), 0, None)
+            .await;
+        assert!(matches!(result,Err(ref e) if *e==expected), "{path}");
+    }
+    assert!(matches!(
+        a.fetch_content("https://outside.example.com/docs/a.png", 0, None)
+            .await,
+        Err(SiteError::Scope)
+    ));
+    let only = a
+        .fetch("https://docs.example.com/docs/image-only.htm", 0, None)
+        .await
+        .unwrap();
+    assert_eq!(only.total_characters, 0);
+    assert_eq!(only.assets.len(), 1);
+    let Fetched::File(download) = a
+        .fetch_content("https://docs.example.com/docs/download", 0, None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected file")
+    };
+    assert_eq!(download.mime, "application/pdf");
+    assert_eq!(
+        download.bytes,
+        include_bytes!("../tests/fixtures/manual.pdf")
+    );
+    drop(download);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(a.fetch_content(image, 0, None).await.unwrap());
+    }
+    assert!(matches!(
+        a.fetch_content(image, 0, None).await,
+        Err(SiteError::Busy)
+    ));
+    drop(held);
+    assert!(a.fetch_content(image, 0, None).await.is_ok());
+    fixture.expire();
+    assert!(matches!(
+        a.fetch_content(image, 0, None).await,
+        Err(SiteError::LoginRequired)
+    ));
 }

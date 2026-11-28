@@ -51,11 +51,13 @@ impl Error {
         let status = match self {
             Self::Unauthorized => "unauthorized",
             Self::UnsupportedSite => "unsupported_site",
-            Self::Busy => "busy",
+            Self::Busy | Self::Site(SiteError::Busy) => "busy",
             Self::InvalidHandoff => "invalid_handoff",
             Self::Site(SiteError::LoginRequired) => "login_required",
             Self::Site(SiteError::Changed) => "document_changed",
             Self::Site(SiteError::Content) => "unsupported_content",
+            Self::Site(SiteError::AccessDenied) => "access_denied",
+            Self::Site(SiteError::Size) => "size_limit_exceeded",
             _ => "error",
         };
         json!({"status":status,"message":self.to_string()})
@@ -182,6 +184,8 @@ pub struct Service {
     sites: BTreeMap<String, Site>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
+    #[cfg(feature = "test-fixture")]
+    fixture: Option<Arc<isoc_site::Fixture>>,
 }
 impl Service {
     /// Start with explicitly configured sites and one persistent encrypted profile store.
@@ -215,7 +219,23 @@ impl Service {
             sites: configured,
             state: Mutex::new(State::default()),
             changed: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-fixture")]
+            fixture: None,
         })
+    }
+    /// Inject only the fixed synthetic HTTPS fixture in debug integration tests.
+    #[cfg(feature = "test-fixture")]
+    pub fn with_test_fixture(mut self, fixture: Arc<isoc_site::Fixture>) -> Self {
+        self.fixture = Some(fixture);
+        self
+    }
+    fn session(&self, origin: &str, profile: Option<&[u8]>) -> Result<Session, Error> {
+        let site = self.site(origin)?.clone();
+        #[cfg(feature = "test-fixture")]
+        if let Some(fixture) = &self.fixture {
+            return Ok(fixture.configured_session(site, profile));
+        }
+        Ok(Session::new(site, profile)?)
     }
     fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
         self.state.lock().map_err(|_| Error::Internal)
@@ -349,7 +369,7 @@ impl Service {
                 return Err(Error::InvalidHandoff);
             }
         }
-        let session = Session::new(self.site(&pair.1)?.clone(), None)?;
+        let session = self.session(&pair.1, None)?;
         let form = session.begin().await?;
         let mut state = self.lock()?;
         self.live(&pair.0)?;
@@ -455,7 +475,12 @@ impl Service {
             })
         }
     }
-    async fn query(&self, subject: &str, origin: &str, mode: Query<'_>) -> Result<Value, Error> {
+    async fn query(
+        &self,
+        subject: &str,
+        origin: &str,
+        mode: Query<'_>,
+    ) -> Result<Retrieved, Error> {
         let pair = (subject.to_owned(), origin.to_owned());
         let _guard = self.read_operation(&pair).await?;
         let Some(profile) = self
@@ -463,36 +488,33 @@ impl Service {
             .load(subject, origin)
             .map_err(|_| Error::Internal)?
         else {
-            return Ok(json!({"status":"login_required","engine":"http","implementation":"rust"}));
+            return Ok(Retrieved::Json(login_required()));
         };
-        let session = Session::new(self.site(origin)?.clone(), Some(&profile))?;
+        let session = self.session(origin, Some(&profile))?;
         let result = match mode {
-            Query::Status => session.probe().await.map(
-                |ok| json!({"status":if ok{"authenticated"}else{"login_required"},"engine":"http","implementation":"rust"}),
-            ),
-            Query::Search(q) => session
-                .search(q)
-                .await
-                .and_then(|r| serde_json::to_value(r).map_err(|_| SiteError::Content)),
-            Query::Fetch(u, o, r) => session
-                .fetch(u, o, r)
-                .await
-                .and_then(|r| serde_json::to_value(r).map_err(|_| SiteError::Content)),
+            Query::Status => session.probe().await.map(|ok| Retrieved::Json(json!({"status":if ok{"authenticated"}else{"login_required"},"engine":"http","implementation":"rust"}))),
+            Query::Search(q) => session.search(q).await.and_then(|r| serde_json::to_value(r).map(Retrieved::Json).map_err(|_| SiteError::Content)),
+            Query::Fetch(u,o,r) => session.fetch_content(u,o,r).await.and_then(|result| match result {
+                isoc_site::Fetched::Document(d) => serde_json::to_value(d).map(Retrieved::Json).map_err(|_| SiteError::Content),
+                isoc_site::Fetched::File(f) => Ok(Retrieved::File(Box::new(f))),
+            }),
         };
         let _state = self.lock()?;
         self.live(subject)?;
         match result {
-            Ok(v) if v.get("status").and_then(Value::as_str) == Some("login_required") => {
+            Ok(Retrieved::Json(v))
+                if v.get("status").and_then(Value::as_str) == Some("login_required") =>
+            {
                 self.profiles
                     .delete(subject, origin)
                     .map_err(|_| Error::Internal)?;
-                Ok(v)
+                Ok(Retrieved::Json(v))
             }
             Err(SiteError::LoginRequired) => {
                 self.profiles
                     .delete(subject, origin)
                     .map_err(|_| Error::Internal)?;
-                Ok(json!({"status":"login_required","engine":"http","implementation":"rust"}))
+                Ok(Retrieved::Json(login_required()))
             }
             Ok(v) => {
                 self.profiles
@@ -500,25 +522,35 @@ impl Service {
                     .map_err(|_| Error::Internal)?;
                 Ok(v)
             }
+            Err(SiteError::AccessDenied) => {
+                self.profiles
+                    .save(subject, origin, &session.profile()?)
+                    .map_err(|_| Error::Internal)?;
+                Err(SiteError::AccessDenied.into())
+            }
             Err(e) => Err(e.into()),
         }
     }
     /// Check the current site authentication.
     pub async fn auth_status(&self, subject: &str, origin: &str) -> Result<Value, Error> {
-        self.query(subject, origin, Query::Status).await
+        self.query(subject, origin, Query::Status)
+            .await?
+            .into_json()
     }
     /// Search authorized source documents.
     pub async fn search(&self, subject: &str, origin: &str, q: &str) -> Result<Value, Error> {
-        self.query(subject, origin, Query::Search(q)).await
+        self.query(subject, origin, Query::Search(q))
+            .await?
+            .into_json()
     }
-    /// Retrieve one authorized source document.
+    /// Retrieve an authorized HTML document or original file.
     pub async fn fetch(
         &self,
         subject: &str,
         url: &str,
         offset: usize,
         revision: Option<&str>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Retrieved, Error> {
         let origin = self.origin_for_url(url)?;
         self.query(subject, &origin, Query::Fetch(url, offset, revision))
             .await
@@ -559,6 +591,24 @@ impl Service {
             .map_err(|_| Error::Internal)?;
         Ok(())
     }
+}
+/// Typed authorized retrieval; binary data never passes through JSON text.
+pub enum Retrieved {
+    /// Existing structured HTML or status response.
+    Json(Value),
+    /// Original verified file bytes.
+    File(Box<isoc_site::FileData>),
+}
+impl Retrieved {
+    fn into_json(self) -> Result<Value, Error> {
+        match self {
+            Self::Json(v) => Ok(v),
+            Self::File(_) => Err(Error::Internal),
+        }
+    }
+}
+fn login_required() -> Value {
+    json!({"status":"login_required","engine":"http","implementation":"rust"})
 }
 enum Query<'a> {
     Status,

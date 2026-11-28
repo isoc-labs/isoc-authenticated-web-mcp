@@ -1,0 +1,7 @@
+# Development acceptance only; not a product runtime dependency.
+python-docx==1.2.0
+python-pptx==1.0.2
+Pillow==12.3.0
+lxml==6.1.1
+XlsxWriter==3.2.9
+typing_extensions==4.16.0

@@ -1,0 +1,3 @@
+
+# Preserve binary test artifacts, including PDF xref whitespace.
+crates/isoc-site/tests/fixtures/*.pdf binary

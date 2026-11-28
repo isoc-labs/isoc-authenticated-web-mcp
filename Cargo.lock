@@ -1040,6 +1040,7 @@ dependencies = [
  "hyper-util",
  "isoc-http",
  "isoc-net",
+ "percent-encoding",
  "reqwest",
  "rustls",
  "scraper",

@@ -3,7 +3,7 @@ use crate::{SiteError, selector};
 use ego_tree::iter::Edge;
 use scraper::{ElementRef, Html, node::Element};
 
-fn chrome(e: &Element) -> bool {
+pub(crate) fn chrome(e: &Element) -> bool {
     matches!(
         e.name(),
         "script" | "style" | "template" | "noscript" | "head" | "nav"
@@ -26,7 +26,7 @@ fn chrome(e: &Element) -> bool {
     })
 }
 
-fn content_root(html: &Html) -> Result<ElementRef<'_>, SiteError> {
+pub(crate) fn content_root(html: &Html) -> Result<ElementRef<'_>, SiteError> {
     // Prefer a unique explicit content landmark. Multiple articles/cards are
     // not evidence that the first is the complete document.
     for query in ["#mc-main-content", "[role=main]", "main", "article", "body"] {

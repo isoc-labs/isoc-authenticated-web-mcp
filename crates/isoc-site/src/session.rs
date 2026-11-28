@@ -156,7 +156,7 @@ impl Session {
             Err(SiteError::Scope)
         }
     }
-    async fn read_body(mut response: reqwest::Response, max: usize) -> Result<String, SiteError> {
+    async fn read_bytes(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, SiteError> {
         let mut bytes = Vec::new();
         if response.content_length().is_some_and(|n| n > max as u64) {
             return Err(SiteError::Size);
@@ -167,14 +167,18 @@ impl Session {
             }
             bytes.extend_from_slice(&chunk);
         }
-        String::from_utf8(bytes).map_err(|_| SiteError::Content)
+        Ok(bytes)
     }
-    async fn request(
+    async fn read_body(response: reqwest::Response, max: usize) -> Result<String, SiteError> {
+        String::from_utf8(Self::read_bytes(response, max).await?).map_err(|_| SiteError::Content)
+    }
+    async fn request_raw(
         &self,
         mut url: String,
         login: bool,
         mut fields: Option<BTreeMap<String, String>>,
-    ) -> Result<(String, String), SiteError> {
+        accept: &str,
+    ) -> Result<(reqwest::Response, String), SiteError> {
         let operation = async {
             for _ in 0..=5 {
                 self.policy(&url, login, fields.is_some())?;
@@ -183,7 +187,8 @@ impl Session {
                     None => self.client.get(&url),
                 };
                 let response = request
-                    .header(ACCEPT, "text/html")
+                    .header(ACCEPT, accept)
+                    .header("accept-encoding", "identity")
                     .send()
                     .await
                     .map_err(|_| SiteError::Transport)?;
@@ -203,27 +208,52 @@ impl Session {
                     fields = None;
                     continue;
                 }
-                if matches!(status, 401 | 403) {
+                if status == 401 {
                     return Err(SiteError::LoginRequired);
+                }
+                if status == 403 {
+                    return Err(SiteError::AccessDenied);
                 }
                 if status != 200 {
                     return Err(SiteError::Transport);
                 }
-                if !response
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|h| h.to_str().ok())
-                    .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
-                {
-                    return Err(SiteError::Content);
-                }
-                return Ok((Self::read_body(response, MAX_BODY).await?, url));
+                return Ok((response, url));
             }
             Err(SiteError::Scope)
         };
         tokio::time::timeout(Duration::from_secs(20), operation)
             .await
             .map_err(|_| SiteError::Transport)?
+    }
+    async fn request(
+        &self,
+        url: String,
+        login: bool,
+        fields: Option<BTreeMap<String, String>>,
+    ) -> Result<(String, String), SiteError> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (response, actual) = self
+                .request_raw(url, login, fields, "text/html")
+                .await
+                .map_err(|e| {
+                    if e == SiteError::AccessDenied {
+                        SiteError::LoginRequired
+                    } else {
+                        e
+                    }
+                })?;
+            if !response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+            {
+                return Err(SiteError::Content);
+            }
+            Ok((Self::read_body(response, MAX_BODY).await?, actual))
+        })
+        .await
+        .map_err(|_| SiteError::Transport)?
     }
     /// Test the protected page; denial or a login form means reauthentication is required.
     pub async fn probe(&self) -> Result<bool, SiteError> {
@@ -269,26 +299,126 @@ impl Session {
         }
         Ok(Some(login_form(&self.site, &url, &body)?))
     }
-    /// Read one protected document with revision-checked continuation.
+    /// Read one protected HTML document with revision-checked continuation.
     pub async fn fetch(
         &self,
         url: &str,
         offset: usize,
         revision: Option<&str>,
     ) -> Result<DocumentChunk, SiteError> {
+        match self.fetch_content(url, offset, revision).await? {
+            crate::Fetched::Document(d) => Ok(d),
+            crate::Fetched::File(_) => Err(SiteError::Content),
+        }
+    }
+    /// Retrieve HTML or an allowlisted original binary file with the same session.
+    pub async fn fetch_content(
+        &self,
+        url: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<crate::Fetched, SiteError> {
+        if url.len() > 4096 {
+            return Err(SiteError::Scope);
+        }
         self.site.document(url)?;
         if !self.probe().await? {
             return Err(SiteError::LoginRequired);
         }
-        let (body, actual) = self.request(url.to_owned(), false, None).await?;
-        if self.site.authentication(&actual).is_ok() {
-            return Err(SiteError::LoginRequired);
-        }
-        let p = Page::parse(&body)?;
-        if p.requires_login(&self.site, &actual) {
-            return Err(SiteError::LoginRequired);
-        }
-        p.chunk(&actual, offset, revision)
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let result = self
+                .request_raw(
+                    url.to_owned(),
+                    false,
+                    None,
+                    "text/html, image/*, application/pdf, application/octet-stream, */*;q=0.8",
+                )
+                .await;
+            let (response, actual) = match result {
+                Err(SiteError::AccessDenied) if !self.probe().await? => {
+                    return Err(SiteError::LoginRequired);
+                }
+                other => other?,
+            };
+            if self.site.authentication(&actual).is_ok() {
+                return Err(SiteError::LoginRequired);
+            }
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            if content_type
+                .split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+            {
+                let body = Self::read_body(response, MAX_BODY).await?;
+                let p = Page::parse(&body)?;
+                if p.requires_login(&self.site, &actual) {
+                    return Err(SiteError::LoginRequired);
+                }
+                let (assets, assets_truncated) = crate::files::references(
+                    &scraper::Html::parse_document(&body),
+                    &self.site,
+                    &actual,
+                )?;
+                let mut chunk =
+                    p.chunk_with_assets(&actual, offset, revision, !assets.is_empty())?;
+                if offset == 0 {
+                    chunk.assets = assets;
+                    chunk.assets_truncated = assets_truncated;
+                }
+                return Ok(crate::Fetched::Document(chunk));
+            }
+            if offset != 0 && revision.is_none() {
+                return Err(SiteError::Offset);
+            }
+            // Reject content-encoded bodies rather than accidentally changing original bytes.
+            if response
+                .headers()
+                .get("content-encoding")
+                .is_some_and(|v| v != "identity")
+            {
+                return Err(SiteError::Content);
+            }
+            if actual.len() > 4096 {
+                return Err(SiteError::Scope);
+            }
+            let actual = self.site.document(&actual)?;
+            let permit = crate::files::permit()?;
+            let metadata = ["content-disposition", "etag", "last-modified"].map(|name| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_owned)
+            });
+            let mime = crate::files::media_type(
+                &content_type,
+                &actual,
+                metadata.first().and_then(Option::as_deref),
+            )?;
+            let bytes = Self::read_bytes(response, crate::MAX_FILE).await?;
+            let mut file = crate::FileData::checked(&actual, mime, bytes, permit)?;
+            let [disposition, etag, modified] = metadata;
+            file.source_metadata(
+                &content_type,
+                disposition.as_deref(),
+                etag.as_deref(),
+                modified.as_deref(),
+            );
+            if offset >= file.bytes.len() {
+                return Err(SiteError::Offset);
+            }
+            if revision.is_some_and(|r| r != file.sha256) {
+                return Err(SiteError::Changed);
+            }
+            Ok(crate::Fetched::File(file))
+        })
+        .await
+        .map_err(|_| SiteError::Transport)?
     }
     async fn asset(&self, name: &str) -> Result<String, SiteError> {
         let url = self.url(&format!("{}Data/{name}", self.site.document_prefix));
@@ -695,6 +825,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixture"))]
 #[path = "session_fixture.rs"]
 mod fixture;
+#[cfg(feature = "test-fixture")]
+pub use fixture::Fixture;
