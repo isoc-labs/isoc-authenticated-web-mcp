@@ -159,7 +159,7 @@ pub struct Link {
 pub struct Page {
     /// Title.
     pub title: String,
-    /// Plain text.
+    /// Readable body text with paragraph, list, table and code boundaries.
     pub text: String,
     /// Raw link targets and titles.
     pub links: Vec<Link>,
@@ -188,17 +188,7 @@ impl Page {
             .next()
             .map(|e| normalized(e.text()))
             .unwrap_or_default();
-        let text = normalized(html.tree.nodes().filter_map(|node| {
-            let text = node.value().as_text()?;
-            if node.ancestors().any(|n| {
-                n.value().as_element().is_some_and(|e| {
-                    matches!(e.name(), "script" | "style" | "template" | "noscript")
-                })
-            }) {
-                return None;
-            }
-            Some(text.as_ref())
-        }));
+        let text = extract::document_text(&html)?;
         let links = html
             .select(&selector("a[href]")?)
             .filter_map(|a| {
@@ -255,10 +245,14 @@ impl Page {
     pub fn authenticated(&self, site: &Site, url: &str) -> bool {
         site.document(url).is_ok()
             && !self.requires_login(site, url)
-            && self
+            && (self
                 .text
                 .to_lowercase()
                 .contains(&site.content_marker.to_lowercase())
+                || self
+                    .title
+                    .to_lowercase()
+                    .contains(&site.content_marker.to_lowercase()))
     }
     /// Return a Unicode-character page with a revision that prevents mixed versions.
     pub fn chunk(
@@ -283,6 +277,7 @@ impl Page {
         Ok(DocumentChunk {
             status: "ok",
             engine: "http",
+            implementation: "rust",
             url: url.to_owned(),
             title: self.title.clone(),
             text,
@@ -302,6 +297,8 @@ pub struct DocumentChunk {
     pub status: &'static str,
     /// Engine.
     pub engine: &'static str,
+    /// Runtime implementation, independent of transport.
+    pub implementation: &'static str,
     /// Source URL.
     pub url: String,
     /// Source title.
@@ -325,5 +322,6 @@ pub struct DocumentChunk {
 /// MadCap published index reader.
 pub mod madcap;
 
+mod extract;
 mod session;
 pub use session::{Field, LoginForm, SearchResult, Session};

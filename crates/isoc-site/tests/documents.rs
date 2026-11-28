@@ -36,7 +36,7 @@ fn exact_scope_and_relative_links() {
 }
 #[test]
 fn data_only_extraction() {
-    let p = Page::parse("<title>Private docs</title><main>Network &amp; 한글<a href='a.htm'>Reference</a></main><script>not document content</script><style>not CSS content</style><template>not template content</template>").unwrap();
+    let p = Page::parse("<title>Private docs</title><main>Network &amp; 한글 <a href='a.htm'>Reference</a></main><script>not document content</script><style>not CSS content</style><template>not template content</template>").unwrap();
     assert_eq!(p.title, "Private docs");
     assert!(p.text.contains("Network & 한글 Reference"));
     assert!(!p.text.contains("not "));
@@ -85,6 +85,55 @@ fn unicode_pagination_and_changed_document() {
 #[test]
 fn configured_auth_action_is_not_document() {
     let p=Page::parse("<title>Private docs</title><form method='POST' action='/auth/start'><input name='id'></form>").unwrap();
+    assert!(p.requires_login(&site(), "https://docs.example.com/docs/home.htm"));
+    assert!(!p.authenticated(&site(), "https://docs.example.com/docs/home.htm"));
+}
+
+#[test]
+fn document_landmark_removes_chrome_and_preserves_technical_structure() {
+    let html = r#"<html><head><title>Manual</title></head><body>
+    <header>Account Settings Logout</header><nav>Skip To Main Content</nav>
+    <div role="main" id="mc-main-content"><div class="MCBreadcrumbsBox">You are here</div>
+    <h1>Sensor setup</h1><p>Use eth<b>0</b> and UDP 4789.</p>
+    <ul><li>Keep this warning</li><li>Restart only after validation</li></ul>
+    <table><tr><th>Port</th><th>Protocol</th></tr><tr><td>4789</td><td>UDP</td></tr></table>
+    <pre>if enabled:
+    start()
+    # 한국어
+</pre><p>Account Settings is a legitimate feature name.</p>
+    <script>do not execute</script></div><footer>Version 7.1</footer></body></html>"#;
+    let p = Page::parse(html).unwrap();
+    assert_eq!(p.title, "Manual");
+    assert!(p.text.contains("Sensor setup\nUse eth0 and UDP 4789."));
+    assert!(
+        p.text
+            .contains("- Keep this warning\n- Restart only after validation")
+    );
+    assert!(p.text.contains("Port\tProtocol\n4789\tUDP"));
+    assert!(p.text.contains("if enabled:\n    start()\n    # 한국어"));
+    assert!(
+        p.text
+            .contains("Account Settings is a legitimate feature name.")
+    );
+    for noise in [
+        "Logout",
+        "Skip To Main Content",
+        "You are here",
+        "Version 7.1",
+        "do not execute",
+    ] {
+        assert!(!p.text.contains(noise), "{noise}");
+    }
+}
+
+#[test]
+fn fallback_preserves_multiple_articles_and_login_detection() {
+    let p=Page::parse("<nav>Navigation</nav><article><header>First</header><p>One</p></article><article><p>Two</p></article>").unwrap();
+    assert!(p.text.contains("First"));
+    assert!(p.text.contains("One"));
+    assert!(p.text.contains("Two"));
+    assert!(!p.text.contains("Navigation"));
+    let p=Page::parse("<main>Private docs</main><form method='post' action='/auth/start'><input name='email' type='email'></form>").unwrap();
     assert!(p.requires_login(&site(), "https://docs.example.com/docs/home.htm"));
     assert!(!p.authenticated(&site(), "https://docs.example.com/docs/home.htm"));
 }

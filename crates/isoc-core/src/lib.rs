@@ -468,7 +468,7 @@ impl Service {
         let session = Session::new(self.site(origin)?.clone(), Some(&profile))?;
         let result = match mode {
             Query::Status => session.probe().await.map(
-                |ok| json!({"status":if ok{"authenticated"}else{"login_required"},"engine":"http"}),
+                |ok| json!({"status":if ok{"authenticated"}else{"login_required"},"engine":"http","implementation":"rust"}),
             ),
             Query::Search(q) => session
                 .search(q)
