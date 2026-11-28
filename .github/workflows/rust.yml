@@ -1,7 +1,7 @@
 name: Rust Core Engine
 
-# Project-native CI for the Rust core, declared in .engineering/project.yaml.
-# Independent of the Python suites: own runners, no Python, no browser. The same commands
+# Project-native CI for the Rust service, declared in .engineering/project.yaml.
+# No Python product or browser dependency. The same commands
 # are recorded as scenarios ISOC-RUST-UNIT-001 / ISOC-RUST-SUPPLY-001 in .engineering/tests.yaml.
 on:
   pull_request:
@@ -12,7 +12,11 @@ on:
       - "deny.toml"
       - "rust-toolchain.toml"
       - "scripts/ci/rust-*.sh"
-      - "scripts/state-*.sh"
+      - "scripts/**"
+      - "deploy/**"
+      - "config/**"
+      - "docs/**"
+      - ".engineering/**"
       - ".github/workflows/rust.yml"
   push:
     branches: [main]

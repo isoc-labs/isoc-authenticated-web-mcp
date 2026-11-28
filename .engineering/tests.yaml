@@ -1,43 +1,6 @@
 version: 1
-
-setup_command: "python -m pip install -r requirements.lock && python -m pip install --no-deps -e . && python -m playwright install --with-deps chromium"
-
+setup_command: ''
 paths:
-  "src/**":
-    domains:
-      - "core"
-  "tests/**":
-    domains:
-      - "core"
-
-  "pyproject.toml":
-    domains: [core]
-  "requirements.lock":
-    domains: [core]
-  "scripts/test.sh":
-    domains: [core]
-  "scripts/state-*.sh":
-    domains: [rust]
-  "scripts/run-rust-staging.sh":
-    domains: [rust]
-  "scripts/smoke-rust-staging.py":
-    domains: [rust]
-  "scripts/run-http-staging.sh":
-    domains: [core]
-  "scripts/create-dev-tls.sh":
-    domains: [core]
-  "scripts/run-http-dev.sh":
-    domains: [core]
-  "scripts/probe_stellar.py":
-    domains: [core]
-  "deploy/**":
-    domains: [rust]
-  "docs/**":
-    domains: [core, rust]
-  "config/**":
-    domains: [core]
-  ".gitignore":
-    domains: [core, rust]
   "crates/**":
     domains: [rust]
   "Cargo.toml":
@@ -48,39 +11,19 @@ paths:
     domains: [rust]
   "rust-toolchain.toml":
     domains: [rust]
-  "scripts/ci/rust-*.sh":
+  "scripts/**":
+    domains: [rust]
+  "deploy/**":
+    domains: [rust]
+  "docs/**":
+    domains: [rust]
+  "config/**":
+    domains: [rust]
+  ".gitignore":
     domains: [rust]
   ".github/workflows/rust.yml":
     domains: [rust]
 scenarios:
-  - id: ISOC-CORE-UNIT-001
-    cost: cheap
-    estimated_seconds: 3
-    timeout_seconds: 60
-    agent_default: true
-    scope: unit
-    name: Identity, encrypted persistence, local policy and handoff lifecycle
-    level: unit
-    domains: [core]
-    triggers: [affected, pr, preflight, release]
-    platforms: [linux, github-actions]
-    command: "python -m pytest -q tests/test_state.py tests/test_handoff.py tests/test_http_engine.py tests/test_public_http.py tests/test_oauth.py tests/test_trial_app.py tests/test_madcap.py"
-    invariants: ["identity isolation, encrypted profiles, local URL boundary, grant expiry, offline backup and restore, scoped cookie transfer and HTML extraction"]
-    release_gate: true
-  - id: ISOC-CORE-INTEGRATION-001
-    cost: medium
-    estimated_seconds: 30
-    timeout_seconds: 180
-    agent_default: true
-    scope: integration
-    name: HTTP handoff UI and MCP SDK synthetic reference workflow
-    level: integration
-    domains: [core]
-    triggers: [affected, pr, preflight, release]
-    platforms: [linux, github-actions]
-    command: "bash scripts/test.sh tests/test_http_app.py tests/test_tls_dev.py"
-    invariants: ["independent MCP clients, human login view, one-use grant, search and fetch, restart recovery, logout, cross-user isolation, HTTP first, cookie updates, redirect rejection, two-step HTTP login, multi-site subject isolation, OAuth resource metadata, 20-user admission, TLS host/origin trust and staging rejection"]
-    release_gate: true
   - id: ADOPTED-STATIC-001
     cost: cheap
     estimated_seconds: 2
@@ -90,7 +33,7 @@ scenarios:
     name: Git whitespace validation
     level: static
     domains:
-      - "core"
+      - "rust"
     triggers:
       - pr
       - preflight
@@ -107,13 +50,13 @@ scenarios:
     timeout_seconds: 1800
     agent_default: true
     scope: unit
-    name: Rust core engine format, lint, tests and release build
+    name: Rust HTTP-only service format, lint, tests and release build
     level: unit
     domains: [rust]
     triggers: [preflight, release]
     platforms: [linux, github-actions]
     command: "bash scripts/ci/rust-quality.sh"
-    invariants: ["exact-origin URL policy, public-address classification, DNS-pinned HTTPS client and encrypted session store behave as specified; no unwrap, panic, indexing or unsafe in the core. On pull requests this runs in the native Rust workflow (.github/workflows/rust.yml), independent of the Python scenarios."]
+    invariants: ["Exact HTTPS origin and DNS policy; OAuth consent and token lifecycle; independent site/connection sessions, grant expiry, HTTP forms, search modes, pagination, 20-session workload, MCP wire contract, offline backup and restore. Native Rust CI executes the same gate on pull requests."]
     release_gate: true
   - id: ISOC-RUST-SUPPLY-001
     cost: medium

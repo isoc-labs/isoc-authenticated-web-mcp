@@ -13,6 +13,6 @@ AI access to authenticated technical documentation using each connection's own a
 
 Use the pinned Rust toolchain, a C build toolchain, and OpenSSL for the local synthetic HTTPS fixture. Run `bash scripts/ci/rust-quality.sh` and `bash scripts/ci/rust-supply-chain.sh`. The service executable is `target/release/isoc-server`. See [OPERATIONS.md](docs/OPERATIONS.md) for deployment and [USER_ACCEPTANCE.md](docs/USER_ACCEPTANCE.md) for real-client testing.
 
-The previous Python implementation is retained temporarily as a migration reference and its remaining checks remain active until Rust replacement evidence is complete. It is not a supported deployment. Historical implementation and trial instructions are available through Git history, not the current design.
+The Python prototype and its product dependencies and browser tests have been retired. Historical evidence remains in Git history. Python tooling used by Engineering System or the standalone protocol smoke is not a product runtime dependency.
 
 The actual ChatGPT and Claude development acceptance flow has succeeded on commit c43f11f. Do not treat that as approval for a different candidate or a production release.

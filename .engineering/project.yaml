@@ -15,7 +15,6 @@ project:
   user_facing: true
   primary_user_surface: mixed
 domains:
-- core
 - rust
 platforms:
 - github-actions

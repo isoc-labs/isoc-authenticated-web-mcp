@@ -671,16 +671,32 @@ mod tests {
             Arc::new(ProfileStore::open(temp.path(), StoreKey::from_bytes([3; 32])).unwrap());
         let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap();
         let origin = site.origin.clone();
+        let mut other = site.clone();
+        other.origin = "https://kb.example.com".to_owned();
+        let other_origin = other.origin.clone();
         let svc = Service::new(
             provider.clone(),
             profiles.clone(),
             clock,
             base.to_owned(),
-            vec![site],
+            vec![site, other],
         )
         .unwrap();
         profiles.save(&a, &origin, b"fixture a").unwrap();
         profiles.save(&b, &origin, b"fixture b").unwrap();
+        profiles
+            .save(&b, &other_origin, b"fixture b, second site")
+            .unwrap();
+        assert!(profiles.load(&a, &other_origin).unwrap().is_none());
+        assert_eq!(
+            svc.origin_for_url("https://kb.example.com/docs/topic.htm")
+                .unwrap(),
+            other_origin
+        );
+        assert!(
+            svc.origin_for_url("https://outside.example.com/docs/topic.htm")
+                .is_err()
+        );
         assert!(
             svc.authenticate(&a, &origin)
                 .unwrap()
@@ -728,5 +744,27 @@ mod tests {
         svc.logout(&b, &origin).unwrap();
         assert!(profiles.load(&b, &origin).unwrap().is_none());
         assert!(svc.lock().unwrap().grants.is_empty());
+        assert_eq!(
+            profiles.load(&b, &other_origin).unwrap(),
+            Some(b"fixture b, second site".to_vec())
+        );
+        assert!(
+            svc.authenticate(&b, &other_origin)
+                .unwrap()
+                .get("login_url")
+                .is_some()
+        );
+        let old = svc.lock().unwrap().grants.keys().next().unwrap().clone();
+        assert!(
+            svc.authenticate(&b, &other_origin)
+                .unwrap()
+                .get("login_url")
+                .is_some()
+        );
+        assert!(!svc.lock().unwrap().grants.contains_key(&old));
+        Service::prune(&mut svc.lock().unwrap(), svc.clock.now() + GRANT_TTL + 1);
+        assert!(svc.lock().unwrap().grants.is_empty());
+        svc.logout(&b, &other_origin).unwrap();
+        assert!(profiles.load(&b, &other_origin).unwrap().is_none());
     }
 }

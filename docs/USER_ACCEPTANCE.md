@@ -1,6 +1,6 @@
 # User acceptance contracts
 
-> Normative scope: docs/PRODUCT_SPEC.md (owner-approved HTTP-only Rust). Existing Python examples are migration-reference material until replaced; all server-side browser fallback and external identity-provider plans are superseded. Real user-browser approval and authentication remain in scope.
+> Normative scope: docs/PRODUCT_SPEC.md (owner-approved HTTP-only Rust). The Python reference, server-side browser fallback and external identity-provider plans are retired. Real user-browser approval and authentication remain in scope.
 
 Surface Reconciliation: inventory and reconcile the public connection URL, OAuth discovery/consent, five MCP tools, browser handoff UI, expiry, re-login, logout, failure messages, source URLs, limits, documentation. Compare actual accessible surfaces to design. No raw backend, CDP, credential or cross-user visibility. Evidence bound to candidate HEAD and deployment.
 Full User E2E: selected runtime acts as independent real user of actual AI client. Connect URL without manual account setup; complete own site login via protected handoff; query Stellar Cyber and second authorized site, inspect citations; new chat, server restart, expiration, reauth, logout; independent users cannot access each other's state. Negative tests and no secret leaks. Development synthetic tests do not satisfy either named gate. Human user gate only with explicit owner opt-in. Production approval separately required.

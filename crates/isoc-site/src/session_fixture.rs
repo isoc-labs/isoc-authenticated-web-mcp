@@ -102,7 +102,13 @@ async fn handle(
         ("GET", "/docs/home.htm") => response(
             200,
             "text/html",
-            "<title>Private docs</title>Private docs",
+            "<title>Private docs</title>Private docs <a href='topic.htm'>Azure vTAP</a>",
+            &[],
+        ),
+        ("GET", "/docs/search.htm") => response(
+            200,
+            "text/html",
+            "<title>Search</title><a href='topic.htm'>Azure vTAP</a><a href='https://outside.example.com/docs/a.htm'>External</a>",
             &[],
         ),
         ("GET", "/docs/topic.htm") => response(
@@ -156,7 +162,7 @@ impl Fixture {
                 "-subj",
                 "/CN=docs.example.com",
                 "-addext",
-                "subjectAltName=DNS:docs.example.com",
+                "subjectAltName=DNS:docs.example.com,DNS:kb.example.com",
                 "-addext",
                 "basicConstraints=critical,CA:FALSE",
                 "-keyout",
@@ -233,6 +239,14 @@ impl Fixture {
     }
     fn session(&self, profile: Option<&[u8]>) -> Session {
         let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+        self.configured_session(site, profile)
+    }
+    fn configured_session(&self, site: Site, profile: Option<&[u8]>) -> Session {
+        let host = Url::parse(&site.origin)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
         let mut session = Session::new(site, profile).unwrap();
         // This test module is compiled only with cfg(test); production uses the public-IP pinned client.
         session.client = Client::builder()
@@ -240,7 +254,7 @@ impl Fixture {
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .tls_certs_only([self.cert.clone()])
-            .resolve("docs.example.com", self.addr)
+            .resolve(&host, self.addr)
             .cookie_provider(session.jar.clone())
             .timeout(Duration::from_secs(5))
             .build()
@@ -335,4 +349,69 @@ async fn concurrent_document_reads_with_twenty_independent_fixture_sessions() {
         started.elapsed()
     );
     assert!(!fixture.session(None).probe().await.unwrap());
+}
+
+#[tokio::test]
+async fn independent_site_scope_and_alternative_search_modes() {
+    let fixture = Fixture::start().await;
+    let a = fixture.session(None);
+    let mut site = a.site.clone();
+    site.origin = "https://kb.example.com".into();
+    site.search_index = None;
+    site.search_path = Some("/docs/search.htm".into());
+    let b = fixture.configured_session(site.clone(), None);
+    let form = a.begin().await.unwrap();
+    let form = a
+        .submit(
+            form,
+            BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        a.submit(form, BTreeMap::from([("code".into(), "123456".into())]))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!b.probe().await.unwrap());
+    assert!(
+        a.fetch("https://kb.example.com/docs/topic.htm", 0, None)
+            .await
+            .is_err()
+    );
+    let form = b.begin().await.unwrap();
+    let form = b
+        .submit(
+            form,
+            BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        b.submit(form, BTreeMap::from([("code".into(), "123456".into())]))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let native = b.search("Azure vTAP").await.unwrap();
+    assert_eq!(native.search_mode, "native");
+    assert_eq!(native.results.len(), 1);
+    assert_eq!(
+        native.results.first().unwrap().url,
+        "https://kb.example.com/docs/topic.htm"
+    );
+    site.search_path = None;
+    let partial = fixture.configured_session(site, Some(&b.profile().unwrap()));
+    let result = partial.search("Azure vTAP").await.unwrap();
+    assert_eq!(result.status, "partial_search");
+    assert_eq!(result.search_mode, "linked_pages");
+    assert!(
+        result
+            .results
+            .iter()
+            .any(|r| r.url == "https://kb.example.com/docs/topic.htm")
+    );
 }
