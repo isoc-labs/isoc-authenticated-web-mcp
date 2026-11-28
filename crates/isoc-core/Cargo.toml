@@ -8,6 +8,8 @@ rust-version.workspace = true
 description = "Bounded per-connection site operations and human handoff"
 [lints]
 workspace = true
+[features]
+test-fixture = ["isoc-site/test-fixture"]
 [dependencies]
 isoc-site = { path = "../isoc-site", version = "0.1.0" }
 isoc-store = { path = "../isoc-store", version = "0.1.0" }

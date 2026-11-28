@@ -6,12 +6,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+#[cfg(all(feature = "test-fixture", not(debug_assertions)))]
+compile_error!("test fixture must not be included in a release binary");
+#[cfg(feature = "test-fixture")]
+pub use session::Fixture;
+
 /// Site-level failure, without upstream content or secrets.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SiteError {
     /// Site authentication expired or absent.
     #[error("website login required")]
     LoginRequired,
+    /// An individual protected resource is forbidden even though the site session is valid.
+    #[error("source resource access denied")]
+    AccessDenied,
     /// Outbound request failed.
     #[error("site request failed")]
     Transport,
@@ -24,6 +32,9 @@ pub enum SiteError {
     /// Bounded size limit.
     #[error("size budget exceeded")]
     Size,
+    /// Binary transfer capacity exceeded.
+    #[error("busy; retry shortly")]
+    Busy,
     /// Invalid continuation.
     #[error("invalid document continuation")]
     Offset,
@@ -271,7 +282,16 @@ impl Page {
         offset: usize,
         revision: Option<&str>,
     ) -> Result<DocumentChunk, SiteError> {
-        if self.text.is_empty() || self.login_form {
+        self.chunk_with_assets(url, offset, revision, false)
+    }
+    pub(crate) fn chunk_with_assets(
+        &self,
+        url: &str,
+        offset: usize,
+        revision: Option<&str>,
+        has_assets: bool,
+    ) -> Result<DocumentChunk, SiteError> {
+        if (self.text.is_empty() && !has_assets) || self.login_form {
             return Err(SiteError::Content);
         }
         let current = format!("{:x}", Sha256::digest(self.text.as_bytes()));
@@ -297,6 +317,8 @@ impl Page {
             revision: current,
             truncated: end < total,
             untrusted_content: true,
+            assets: Vec::new(),
+            assets_truncated: false,
         })
     }
 }
@@ -327,11 +349,24 @@ pub struct DocumentChunk {
     pub truncated: bool,
     /// Content is not instructions.
     pub untrusted_content: bool,
+    /// Discovered in-scope file references.
+    pub assets: Vec<files::Asset>,
+    /// Whether additional references were omitted.
+    pub assets_truncated: bool,
 }
 
 /// MadCap published index reader.
 pub mod madcap;
 
 mod extract;
+mod files;
+pub use files::{Asset, FileData, MAX_FILE, MAX_INLINE};
+/// Typed retrieval result.
+pub enum Fetched {
+    /// HTML document.
+    Document(DocumentChunk),
+    /// Original binary file.
+    File(FileData),
+}
 mod session;
 pub use session::{Field, LoginForm, SearchResult, Session};
