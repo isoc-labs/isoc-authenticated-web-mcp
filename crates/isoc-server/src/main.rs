@@ -4,7 +4,11 @@ use isoc_oauth::{Config, Provider, SystemClock};
 use isoc_site::Site;
 use isoc_store::{ProfileStore, StoreKey};
 use std::{
-    net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
+    net::SocketAddr,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
 };
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,6 +24,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("private state directory required".into());
     }
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    // Exclude concurrent writers and offline backups for the lifetime of the server.
+    let lock_path = root.join(".state.lock");
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err("invalid state lock".into());
+    }
+    let state_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    state_lock.try_lock()?;
+    let state_lock = Arc::new(state_lock);
     let sites: Vec<Site> =
         serde_json::from_slice(&std::fs::read(std::env::var("ISOC_SITES_FILE")?)?)?;
     let clock = Arc::new(SystemClock);
@@ -45,13 +63,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
     core.reap()?;
     let periodic = core.clone();
+    let periodic_lock = state_lock.clone();
     let reaper = tokio::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_secs(5));
         loop {
             timer.tick().await;
             let c = periodic.clone();
+            let lock = periodic_lock.clone();
             if !matches!(
-                tokio::task::spawn_blocking(move || c.reap()).await,
+                tokio::task::spawn_blocking(move || {
+                    let _lock = lock;
+                    c.reap()
+                })
+                .await,
                 Ok(Ok(()))
             ) {
                 eprintln!("periodic session reconciliation failed");
@@ -60,12 +84,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("ISOC HTTP-only MCP listener ready");
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let result = axum::serve(listener, isoc_server::router(core, provider, clock))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
         })
         .await;
     reaper.abort();
+    let _ = reaper.await;
+    drop(state_lock);
     result?;
     Ok(())
 }

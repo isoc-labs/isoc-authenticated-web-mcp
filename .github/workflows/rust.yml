@@ -12,6 +12,7 @@ on:
       - "deny.toml"
       - "rust-toolchain.toml"
       - "scripts/ci/rust-*.sh"
+      - "scripts/state-*.sh"
       - ".github/workflows/rust.yml"
   push:
     branches: [main]

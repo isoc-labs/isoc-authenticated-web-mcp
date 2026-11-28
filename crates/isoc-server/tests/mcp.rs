@@ -236,3 +236,103 @@ async fn mcp_wire_exact_five_tools_and_connection_binding() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[test]
+fn offline_backup_restores_synthetic_connection_and_profile() {
+    use std::{
+        fs,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        process::Command,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source");
+    let backup = dir.path().join("backup");
+    let restored = dir.path().join("restored");
+    fs::create_dir(&src).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(src.join(".state.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let clock = Arc::new(SystemClock);
+    let provider = Provider::open(
+        Some(&src.join("oauth.sqlite")),
+        Config::new(BASE, RES),
+        clock.clone(),
+    )
+    .unwrap();
+    let t = token(&provider);
+    let subject = provider.verify(&t).unwrap();
+    let profiles = ProfileStore::open(
+        &src.join("profiles"),
+        StoreKey::load_or_create(&src.join("profile.key")).unwrap(),
+    )
+    .unwrap();
+    profiles
+        .save(&subject, SITE, b"synthetic fixture profile")
+        .unwrap();
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let run = |script: &str, from: &std::path::Path, to: &std::path::Path| {
+        Command::new("bash")
+            .arg(scripts.join(script))
+            .arg(from)
+            .arg(to)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("state-backup.sh", &src, &backup).status.code(), Some(3));
+    assert!(!backup.exists());
+    drop(profiles);
+    drop(provider);
+    drop(lock);
+    let result = run("state-backup.sh", &src, &backup);
+    assert!(
+        result.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result = run("state-restore.sh", &backup, &restored);
+    assert!(
+        result.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let provider = Provider::open(
+        Some(&restored.join("oauth.sqlite")),
+        Config::new(BASE, RES),
+        clock,
+    )
+    .unwrap();
+    assert_eq!(provider.verify(&t).unwrap(), subject);
+    let profiles = ProfileStore::open(
+        &restored.join("profiles"),
+        StoreKey::load_or_create(&restored.join("profile.key")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        profiles.load(&subject, SITE).unwrap(),
+        Some(b"synthetic fixture profile".to_vec())
+    );
+    assert!(
+        profiles
+            .load("different-fixture-connection", SITE)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!run("state-restore.sh", &backup, &restored).status.success());
+    fs::write(
+        backup.join("SHA256SUMS"),
+        "invalid manifest
+",
+    )
+    .unwrap();
+    assert!(
+        !run("state-restore.sh", &backup, &dir.path().join("tampered"))
+            .status
+            .success()
+    );
+}

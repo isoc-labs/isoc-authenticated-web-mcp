@@ -16,6 +16,8 @@ paths:
     domains: [core]
   "scripts/test.sh":
     domains: [core]
+  "scripts/state-*.sh":
+    domains: [rust]
   "scripts/run-rust-staging.sh":
     domains: [rust]
   "scripts/smoke-rust-staging.py":

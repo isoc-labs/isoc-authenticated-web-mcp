@@ -28,7 +28,7 @@ operations:
   runbook_paths:
   - docs/OPERATIONS.md
   health_command: curl --fail --silent https://browser.isoc.ooo/health
-  backup_command: ''
-  restore_test_command: ''
+  backup_command: bash scripts/state-backup.sh STOPPED_STATE NEW_BACKUP
+  restore_test_command: cargo test -p isoc-server --locked --test mcp offline_backup_restores_synthetic_connection_and_profile
   upgrade_command: ''
   rollback_command: ''
