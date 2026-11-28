@@ -6,7 +6,7 @@ use scraper::{ElementRef, Html, node::Element};
 fn chrome(e: &Element) -> bool {
     matches!(
         e.name(),
-        "script" | "style" | "template" | "noscript" | "head" | "nav" | "footer"
+        "script" | "style" | "template" | "noscript" | "head" | "nav"
     ) || matches!(
         e.attr("role"),
         Some("navigation" | "search" | "contentinfo")
@@ -145,7 +145,7 @@ fn render(root: ElementRef<'_>, fallback: bool) -> String {
                     // headers inside an actual article/main remain content.
                     if chrome(e)
                         || (fallback
-                            && e.name() == "header"
+                            && matches!(e.name(), "header" | "footer")
                             && !node.ancestors().any(|n| {
                                 n.value().as_element().is_some_and(|a| {
                                     matches!(a.name(), "article" | "main" | "section")
@@ -155,6 +155,8 @@ fn render(root: ElementRef<'_>, fallback: bool) -> String {
                         skipped = 1;
                     } else if writer.pre == 0 {
                         writer.open(e);
+                    } else if e.name() == "br" {
+                        writer.out.push('\n');
                     }
                 } else if let Some(t) = node.value().as_text() {
                     writer.text(t.as_ref());

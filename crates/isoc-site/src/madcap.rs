@@ -244,7 +244,7 @@ impl Search {
         }
         Ok(Self {
             words,
-            ordered: rank_words(query),
+            ordered: rank_words(query).into_iter().take(24).collect(),
             bytes: 0,
         })
     }
@@ -370,8 +370,13 @@ impl Search {
     }
     // Bounded lexical evidence, not a claim of full-corpus semantic ranking.
     pub(crate) fn body_score(&self, text: &str) -> usize {
-        let words = rank_words(text);
-        let words: Vec<_> = words.into_iter().take(80_000).collect();
+        let words: Vec<_> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .take(80_000)
+            .map(str::to_owned)
+            .collect();
         let distinct: BTreeSet<_> = self.ordered.iter().collect();
         let mut score = 0;
         for term in distinct {

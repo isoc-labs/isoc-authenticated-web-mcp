@@ -15,3 +15,10 @@ Implementer: CHATGPT_CHAT. Host: DEV DR Atlas. Repository: isoc-labs/isoc-authen
 Current live development service: isoc-web-development.service, enabled, active, RuntimeMaxUSec=infinity, Restart=on-failure. Same c43f11f debug binary, same private state and HTTPS endpoint https://browser.isoc.ooo/mcp. No production release or data migration. Actual ChatGPT connection works without reauthentication after restart. Two profiles preserved; unrelated Parser Studio and Exporter return 200. Prior real-client evidence: PR #1 comment 7222924384.
 
 Next action: qualify the final Rust-only candidate, prepare and verify the development Release upgrade while preserving the existing sessions, then finish actual acceptance including a second authorized site and separately approved production release. No new product features.
+
+
+## Follow-up: document quality
+- [x] Reproduce real ChatGPT/Claude navigation noise, ranking limitations and runtime-label ambiguity.
+- [x] Implement structured document extraction, bounded metadata/body ranking and Rust implementation label; focused extraction, ranking, fallback, authentication and concurrency regression tests pass.
+- [ ] Exact-candidate full regression, CI, release build, live development acceptance against the same real Stellar queries and production-quality gates.
+- [ ] Final user acceptance (including remaining second authorized site and real authentication lifecycle) and formal release.

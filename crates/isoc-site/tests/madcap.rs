@@ -54,3 +54,28 @@ fn exact_and_and_scoped_topics() {
         "https://docs.example.com/docs/azure.htm"
     );
 }
+
+#[test]
+fn title_phrase_and_full_document_rank_above_incidental_matches() {
+    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+    let mut search = Search::new("Data Lake").unwrap();
+    let results = search
+        .topics(
+            &site,
+            0,
+            &[1, 2, 3, 4, 5],
+            r#"define({
+        '1':{u:'../unrelated.htm',t:'Metadata lakeside'},
+        '2':{u:'../generic.htm',t:'Lake data overview'},
+        '3':{u:'../guide.htm',t:'Data Lake'},
+        '4':{u:'../MicroContent/guide.htm',t:'Data Lake'},
+        '5':{u:'../guide.htm',t:'Data Lake'}
+    })"#,
+        )
+        .unwrap();
+    let r = ranked(results);
+    assert_eq!(r.len(), 3);
+    assert!(r.first().unwrap().url.ends_with("/guide.htm"));
+    assert!(r.get(1).unwrap().url.ends_with("/generic.htm"));
+    assert!(r.last().unwrap().url.ends_with("/unrelated.htm"));
+}

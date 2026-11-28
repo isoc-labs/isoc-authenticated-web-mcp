@@ -117,6 +117,18 @@ async fn handle(
             "<title>Azure vTAP</title><main>Azure vTAP test fixture 한글</main>",
             &[],
         ),
+        ("GET", "/docs/a-generic.htm") => response(
+            200,
+            "text/html",
+            "<title>Sensor overview</title><main>Sensor settings. Data is retained. Lake ingestion is mentioned elsewhere.</main>",
+            &[],
+        ),
+        ("GET", "/docs/z-relevant.htm") => response(
+            200,
+            "text/html",
+            "<title>Sensor setup</title><nav>Menu and Logout</nav><main><h1>Data Lake ingestion sensor</h1><p>Data Lake ingestion sensor configuration. Configure Data Lake ingestion sensor output.</p></main>",
+            &[],
+        ),
         ("GET", "/docs/Data/Search.js") => response(
             200,
             "application/javascript",
@@ -126,7 +138,7 @@ async fn handle(
         ("GET", "/docs/Data/SearchStem_Chunk0.js") => response(
             200,
             "application/javascript",
-            "define({az:{Azure:[1]}})",
+            "define({az:{Azure:[1]},da:{data:[2,3]},la:{lake:[2,3]},ing:{ingestion:[2,3]},se:{sensor:[2,3]},un:{unavailable:[4]}})",
             &[],
         ),
         ("GET", "/docs/Data/SearchStem_Chunk1.js") => response(
@@ -138,7 +150,7 @@ async fn handle(
         ("GET", "/docs/Data/SearchTopic_Chunk0.js") => response(
             200,
             "application/javascript",
-            "define({'1':{u:'../topic.htm',t:'Azure vTAP'}})",
+            "define({'1':{u:'../topic.htm',t:'Azure vTAP'},'2':{u:'../a-generic.htm',t:'Sensor overview'},'3':{u:'../z-relevant.htm',t:'Sensor setup'},'4':{u:'../missing.htm',t:'Unavailable'}})",
             &[],
         ),
         _ => response(403, "text/html", "Denied", &[]),
@@ -414,4 +426,39 @@ async fn independent_site_scope_and_alternative_search_modes() {
             .iter()
             .any(|r| r.url == "https://kb.example.com/docs/topic.htm")
     );
+}
+
+#[tokio::test]
+async fn body_ranking_promotes_relevant_content_and_fallback_keeps_results() {
+    let fixture = Fixture::start().await;
+    let session = fixture.session(None);
+    let form = session.begin().await.unwrap();
+    let form = session
+        .submit(
+            form,
+            BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        session
+            .submit(form, BTreeMap::from([("code".into(), "123456".into())]))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let r = session.search("Data Lake ingestion sensor").await.unwrap();
+    assert_eq!(r.matched_topic_count, Some(2));
+    assert_eq!(r.ranking_mode, "metadata_and_bounded_body");
+    assert_eq!(r.ranking_pages_examined, 2);
+    assert_eq!(
+        r.results.first().unwrap().url,
+        "https://docs.example.com/docs/z-relevant.htm"
+    );
+    let r = session.search("unavailable").await.unwrap();
+    assert_eq!(r.matched_topic_count, Some(1));
+    assert_eq!(r.ranking_mode, "metadata_only_body_incomplete");
+    assert_eq!(r.results.len(), 1);
+    assert!(session.probe().await.unwrap());
 }

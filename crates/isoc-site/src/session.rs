@@ -390,17 +390,18 @@ impl Session {
             }
         }
         let examined = scores.len();
-        if complete && examined == n {
-            if let Some(prefix) = candidates.get_mut(..n) {
-                for (candidate, score) in prefix.iter_mut().zip(scores) {
-                    candidate.0 += score;
-                }
-                prefix.sort_by(|a, b| {
-                    b.0.cmp(&a.0)
-                        .then_with(|| a.2.url.cmp(&b.2.url))
-                        .then_with(|| a.1.cmp(&b.1))
-                });
+        if complete
+            && examined == n
+            && let Some(prefix) = candidates.get_mut(..n)
+        {
+            for (candidate, score) in prefix.iter_mut().zip(scores) {
+                candidate.0 += score;
             }
+            prefix.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.2.url.cmp(&b.2.url))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
         }
         let mode = if complete && examined == n {
             "metadata_and_bounded_body"

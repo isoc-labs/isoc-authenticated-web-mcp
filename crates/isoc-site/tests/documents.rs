@@ -137,3 +137,13 @@ fn fallback_preserves_multiple_articles_and_login_detection() {
     assert!(p.requires_login(&site(), "https://docs.example.com/docs/home.htm"));
     assert!(!p.authenticated(&site(), "https://docs.example.com/docs/home.htm"));
 }
+
+#[test]
+fn site_marker_outside_landmark_and_document_footnote_are_preserved_appropriately() {
+    let p = Page::parse("<header>Private docs</header><main><h1>Sensor</h1><pre>line 1<br>    line 2</pre><footer>Technical footnote</footer></main><footer>Global footer</footer>").unwrap();
+    assert!(p.authenticated(&site(), "https://docs.example.com/docs/home.htm"));
+    assert!(!p.text.contains("Private docs"));
+    assert!(!p.text.contains("Global footer"));
+    assert!(p.text.contains("Technical footnote"));
+    assert!(p.text.contains("line 1\n    line 2"));
+}

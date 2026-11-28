@@ -463,7 +463,7 @@ impl Service {
             .load(subject, origin)
             .map_err(|_| Error::Internal)?
         else {
-            return Ok(json!({"status":"login_required"}));
+            return Ok(json!({"status":"login_required","engine":"http","implementation":"rust"}));
         };
         let session = Session::new(self.site(origin)?.clone(), Some(&profile))?;
         let result = match mode {
@@ -492,7 +492,7 @@ impl Service {
                 self.profiles
                     .delete(subject, origin)
                     .map_err(|_| Error::Internal)?;
-                Ok(json!({"status":"login_required"}))
+                Ok(json!({"status":"login_required","engine":"http","implementation":"rust"}))
             }
             Ok(v) => {
                 self.profiles

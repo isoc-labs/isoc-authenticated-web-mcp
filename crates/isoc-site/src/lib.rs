@@ -166,6 +166,7 @@ pub struct Page {
     /// Indicates an HTTP login form may be present.
     pub login_form: bool,
     post_actions: Vec<String>,
+    authentication_text: String,
 }
 fn selector(s: &str) -> Result<Selector, SiteError> {
     Selector::parse(s).map_err(|_| SiteError::Content)
@@ -189,6 +190,18 @@ impl Page {
             .map(|e| normalized(e.text()))
             .unwrap_or_default();
         let text = extract::document_text(&html)?;
+        // Keep authentication-marker detection independent of extraction.
+        let authentication_text = normalized(html.tree.nodes().filter_map(|node| {
+            let text = node.value().as_text()?;
+            if node.ancestors().any(|n| {
+                n.value().as_element().is_some_and(|e| {
+                    matches!(e.name(), "script" | "style" | "template" | "noscript")
+                })
+            }) {
+                return None;
+            }
+            Some(text.as_ref())
+        }));
         let links = html
             .select(&selector("a[href]")?)
             .filter_map(|a| {
@@ -231,6 +244,7 @@ impl Page {
             links,
             login_form,
             post_actions,
+            authentication_text,
         })
     }
     /// Recognize a form aimed at the configured authentication area even if its field names are unfamiliar.
@@ -245,14 +259,10 @@ impl Page {
     pub fn authenticated(&self, site: &Site, url: &str) -> bool {
         site.document(url).is_ok()
             && !self.requires_login(site, url)
-            && (self
-                .text
+            && self
+                .authentication_text
                 .to_lowercase()
                 .contains(&site.content_marker.to_lowercase())
-                || self
-                    .title
-                    .to_lowercase()
-                    .contains(&site.content_marker.to_lowercase()))
     }
     /// Return a Unicode-character page with a revision that prevents mixed versions.
     pub fn chunk(
