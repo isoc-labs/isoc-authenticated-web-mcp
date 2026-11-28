@@ -84,8 +84,14 @@ pub struct SearchResult {
     pub status: &'static str,
     /// HTTP engine.
     pub engine: &'static str,
+    /// Runtime implementation, independent of transport.
+    pub implementation: &'static str,
     /// Search implementation.
     pub search_mode: &'static str,
+    /// Ranking strategy and whether bounded body enrichment was available.
+    pub ranking_mode: &'static str,
+    /// Number of candidate documents successfully examined for ranking.
+    pub ranking_pages_examined: usize,
     /// Original document references.
     pub results: Vec<Link>,
     /// Number of matched index topics or examined linked pages.
@@ -332,11 +338,98 @@ impl Session {
             .await
             .map_err(|_| SiteError::Transport)?
     }
+    async fn ranking_page(&self, url: &str, search: &madcap::Search) -> Result<usize, SiteError> {
+        let (body, actual) = self.request(url.to_owned(), false, None).await?;
+        if self.site.authentication(&actual).is_ok() {
+            return Err(SiteError::LoginRequired);
+        }
+        let p = Page::parse(&body)?;
+        if p.requires_login(&self.site, &actual) || p.text.is_empty() {
+            return Err(SiteError::Content);
+        }
+        Ok(search.body_score(&p.text))
+    }
+
+    async fn rerank(
+        &self,
+        search: &madcap::Search,
+        mut candidates: Vec<(usize, u64, Link)>,
+        deadline: tokio::time::Instant,
+    ) -> (Vec<Link>, &'static str, usize) {
+        const LIMIT: usize = 16;
+        let n = candidates.len().min(LIMIT);
+        let mut scores = Vec::new();
+        let mut complete = n > 0;
+        for batch in candidates.iter().take(n).collect::<Vec<_>>().chunks(4) {
+            let result = tokio::time::timeout_at(
+                deadline,
+                futures_util::future::join_all(
+                    batch
+                        .iter()
+                        .map(|(_, _, link)| self.ranking_page(&link.url, search)),
+                ),
+            )
+            .await;
+            match result {
+                Ok(values) => {
+                    for value in values {
+                        if let Ok(score) = value {
+                            scores.push(score);
+                        } else {
+                            complete = false;
+                        }
+                    }
+                }
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                break;
+            }
+        }
+        let examined = scores.len();
+        if complete
+            && examined == n
+            && let Some(prefix) = candidates.get_mut(..n)
+        {
+            for (candidate, score) in prefix.iter_mut().zip(scores) {
+                candidate.0 += score;
+            }
+            prefix.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.2.url.cmp(&b.2.url))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+        }
+        let mode = if complete && examined == n {
+            "metadata_and_bounded_body"
+        } else if n == 0 {
+            "metadata_only"
+        } else {
+            "metadata_only_body_incomplete"
+        };
+        (
+            candidates
+                .into_iter()
+                .take(20)
+                .map(|(_, _, link)| link)
+                .collect(),
+            mode,
+            examined,
+        )
+    }
+
     async fn search_inner(&self, query: &str) -> Result<SearchResult, SiteError> {
+        let started = tokio::time::Instant::now();
         let mut result = SearchResult {
             status: "ok",
             engine: "http",
+            implementation: "rust",
             search_mode: "native",
+            ranking_mode: "site_order",
+            ranking_pages_examined: 0,
             results: Vec::new(),
             matched_topic_count: None,
             pages_examined: None,
@@ -374,7 +467,14 @@ impl Session {
             }
             result.search_mode = "madcap_exact_word_and";
             result.matched_topic_count = Some(count);
-            result.results = madcap::ranked(topics);
+            let candidates = madcap::ranked_candidates(topics);
+            let deadline = (started + Duration::from_secs(27))
+                .min(tokio::time::Instant::now() + Duration::from_secs(6));
+            (
+                result.results,
+                result.ranking_mode,
+                result.ranking_pages_examined,
+            ) = self.rerank(&search, candidates, deadline).await;
         } else if let Some(path) = &self.site.search_path {
             let mut url = self.site.document(&self.url(path))?;
             url.query_pairs_mut()
@@ -403,6 +503,7 @@ impl Session {
         } else {
             result.status = "partial_search";
             result.search_mode = "linked_pages";
+            result.ranking_mode = "bounded_link_order";
             let terms: Vec<_> = query
                 .to_lowercase()
                 .split_whitespace()

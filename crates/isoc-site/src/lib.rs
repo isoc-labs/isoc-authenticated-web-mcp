@@ -159,13 +159,14 @@ pub struct Link {
 pub struct Page {
     /// Title.
     pub title: String,
-    /// Plain text.
+    /// Readable body text with paragraph, list, table and code boundaries.
     pub text: String,
     /// Raw link targets and titles.
     pub links: Vec<Link>,
     /// Indicates an HTTP login form may be present.
     pub login_form: bool,
     post_actions: Vec<String>,
+    authentication_text: String,
 }
 fn selector(s: &str) -> Result<Selector, SiteError> {
     Selector::parse(s).map_err(|_| SiteError::Content)
@@ -188,7 +189,9 @@ impl Page {
             .next()
             .map(|e| normalized(e.text()))
             .unwrap_or_default();
-        let text = normalized(html.tree.nodes().filter_map(|node| {
+        let text = extract::document_text(&html)?;
+        // Keep authentication-marker detection independent of extraction.
+        let authentication_text = normalized(html.tree.nodes().filter_map(|node| {
             let text = node.value().as_text()?;
             if node.ancestors().any(|n| {
                 n.value().as_element().is_some_and(|e| {
@@ -241,6 +244,7 @@ impl Page {
             links,
             login_form,
             post_actions,
+            authentication_text,
         })
     }
     /// Recognize a form aimed at the configured authentication area even if its field names are unfamiliar.
@@ -256,7 +260,7 @@ impl Page {
         site.document(url).is_ok()
             && !self.requires_login(site, url)
             && self
-                .text
+                .authentication_text
                 .to_lowercase()
                 .contains(&site.content_marker.to_lowercase())
     }
@@ -283,6 +287,7 @@ impl Page {
         Ok(DocumentChunk {
             status: "ok",
             engine: "http",
+            implementation: "rust",
             url: url.to_owned(),
             title: self.title.clone(),
             text,
@@ -302,6 +307,8 @@ pub struct DocumentChunk {
     pub status: &'static str,
     /// Engine.
     pub engine: &'static str,
+    /// Runtime implementation, independent of transport.
+    pub implementation: &'static str,
     /// Source URL.
     pub url: String,
     /// Source title.
@@ -325,5 +332,6 @@ pub struct DocumentChunk {
 /// MadCap published index reader.
 pub mod madcap;
 
+mod extract;
 mod session;
 pub use session::{Field, LoginForm, SearchResult, Session};

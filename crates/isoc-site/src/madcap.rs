@@ -227,6 +227,7 @@ impl Metadata {
 /// Search state holds matching postings only, never a persisted corpus.
 pub struct Search {
     words: BTreeMap<String, BTreeSet<u64>>,
+    ordered: Vec<String>,
     bytes: usize,
 }
 impl Search {
@@ -241,7 +242,11 @@ impl Search {
         if words.is_empty() || words.len() > 12 || query.len() > 1024 {
             return Err(SiteError::Content);
         }
-        Ok(Self { words, bytes: 0 })
+        Ok(Self {
+            words,
+            ordered: rank_words(query).into_iter().take(24).collect(),
+            bytes: 0,
+        })
     }
     pub(crate) fn budget(&mut self, text: &str) -> Result<(), SiteError> {
         self.bytes = self.bytes.checked_add(text.len()).ok_or(SiteError::Size)?;
@@ -317,11 +322,11 @@ impl Search {
             if url.query().is_some() || !(path.ends_with(".htm") || path.ends_with(".html")) {
                 continue;
             }
-            let score = self
-                .words
-                .keys()
-                .filter(|w| title.to_lowercase().contains(w.as_str()))
-                .count();
+            let filename = url
+                .path_segments()
+                .and_then(Iterator::last)
+                .unwrap_or_default();
+            let score = self.metadata_score(title, filename);
             out.push((
                 score,
                 *id,
@@ -334,13 +339,93 @@ impl Search {
         Ok(out)
     }
 }
-/// Sort by title match and topic id; return up to 20 distinct references.
-pub fn ranked(mut topics: Vec<(usize, u64, Link)>) -> Vec<Link> {
-    topics.sort_by_key(|(score, id, _)| (std::cmp::Reverse(*score), *id));
+// Ranking normalization is intentionally independent of exact index matching.
+fn rank_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+fn phrase(words: &[String], query: &[String]) -> bool {
+    !query.is_empty() && words.windows(query.len()).any(|w| w == query)
+}
+impl Search {
+    fn metadata_score(&self, title: &str, filename: &str) -> usize {
+        let title_words = rank_words(title);
+        let file_words = rank_words(&filename.replace("%20", " "));
+        let distinct: BTreeSet<_> = self.ordered.iter().collect();
+        let title_hits = distinct.iter().filter(|w| title_words.contains(w)).count();
+        let file_hits = distinct.iter().filter(|w| file_words.contains(w)).count();
+        let adjacent = self
+            .ordered
+            .windows(2)
+            .filter(|w| phrase(&title_words, w))
+            .count();
+        usize::from(title_words == self.ordered) * 1000
+            + usize::from(phrase(&title_words, &self.ordered)) * 180
+            + title_hits * 35
+            + file_hits * 12
+            + adjacent * 20
+    }
+    // Bounded lexical evidence, not a claim of full-corpus semantic ranking.
+    pub(crate) fn body_score(&self, text: &str) -> usize {
+        let words: Vec<_> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .take(80_000)
+            .map(str::to_owned)
+            .collect();
+        let distinct: BTreeSet<_> = self.ordered.iter().collect();
+        let mut score = 0;
+        for term in distinct {
+            let count = words.iter().filter(|w| *w == term).take(8).count();
+            if count > 0 {
+                score += 12 + count * 3;
+            }
+        }
+        score
+            + usize::from(phrase(&words, &self.ordered)) * 100
+            + self
+                .ordered
+                .windows(2)
+                .filter(|w| phrase(&words, w))
+                .count()
+                * 25
+    }
+}
+
+/// Rank metadata, suppress only duplicate URLs and matching microcontent
+/// when a full document of the same title is present.
+pub(crate) fn ranked_candidates(mut topics: Vec<(usize, u64, Link)>) -> Vec<(usize, u64, Link)> {
+    let full_titles: BTreeSet<_> = topics
+        .iter()
+        .filter(|(_, _, l)| !l.url.to_ascii_lowercase().contains("/microcontent/"))
+        .map(|(_, _, l)| rank_words(&l.title).join(" "))
+        .collect();
+    topics.retain(|(_, _, l)| {
+        !l.url.to_ascii_lowercase().contains("/microcontent/")
+            || !full_titles.contains(&rank_words(&l.title).join(" "))
+    });
+    topics.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2.url.cmp(&b.2.url))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let mut seen = BTreeSet::new();
     topics
         .into_iter()
-        .filter_map(|(_, _, link)| seen.insert(link.url.clone()).then_some(link))
+        .filter(|(_, _, link)| seen.insert(link.url.clone()))
+        .take(24)
+        .collect()
+}
+
+/// Sort by lexical metadata relevance, returning up to 20 distinct references.
+pub fn ranked(topics: Vec<(usize, u64, Link)>) -> Vec<Link> {
+    ranked_candidates(topics)
+        .into_iter()
         .take(20)
+        .map(|(_, _, link)| link)
         .collect()
 }

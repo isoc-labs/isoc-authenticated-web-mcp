@@ -16,6 +16,7 @@ sha2 = "0.10"
 thiserror = "2"
 url = "2"
 scraper = "0.29"
+ego-tree = "0.11"
 isoc-http = { path = "../isoc-http", version = "0.1.0" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "cookies", "form"] }
 cookie_store = "0.22"

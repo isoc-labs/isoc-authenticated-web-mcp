@@ -1033,6 +1033,7 @@ name = "isoc-site"
 version = "0.1.0"
 dependencies = [
  "cookie_store",
+ "ego-tree",
  "futures-util",
  "http-body-util",
  "hyper",
