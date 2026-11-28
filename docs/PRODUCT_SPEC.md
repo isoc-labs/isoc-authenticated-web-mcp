@@ -19,7 +19,7 @@ Connect AI clients (ChatGPT, Claude and compatible MCP clients) to authenticated
 - HTTP form and email OTP authentication for configured HTTPS sites; cookie persistence and expiration detection.
 - Per-connection and per-site isolation, bounded one-time human login requests, encrypted session storage. Never move a profile to another connection.
 - Native site search or site index (initially MadCap exact-word AND); explicitly label bounded linked-page search as partial, not exhaustive.
-- HTML text extraction, original URLs/titles, revision-checked Unicode-character pagination (20,000 characters per response). Retain explicit size limits and report unsupported content rather than inventing results.
+- HTML text extraction, original URLs/titles, revision-checked Unicode-character pagination (20,000 characters per response). Retain explicit size limits and report unsupported content rather than inventing results. Extract in-scope image and attachment references. The same fetch tool retrieves supported binary formats without transformation, providing MCP image/embedded resource, resource link and authenticated HTTPS attachment download.
 - Multiple configured sites in one MCP connection. Site-specific configuration is permitted.
 - 20 simultaneously active distinct connections; bounded resources and retryable overload.
 - Read-only document operations; logout deletes local site session.
