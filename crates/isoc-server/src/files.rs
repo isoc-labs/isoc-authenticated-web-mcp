@@ -110,7 +110,7 @@ pub(crate) fn tool_result(
         "chunk_bytes":bytes.len(),"chunk_sha256":format!("{:x}",Sha256::digest(bytes)),
         "next_offset":(end < total).then_some(end),"truncated":end < total,
         "payload_filename":part_name,"payload_kind":if whole {"complete_file"} else {"byte_chunk"},
-        "transfer_complete":whole,"chunk_limit_bytes":MAX_INLINE,
+        "transfer_complete":whole,"payload_complete":whole,"is_final_chunk":end == total,"chunk_limit_bytes":MAX_INLINE,
         "continuation":(end < total).then(|| json!({"url":file.url,"offset":end,"revision":file.sha256})),
         "resource_uri":uri,"download_url":format!("{issuer}/files/{reference}"),
         "download_authentication":"same_connection_oauth_bearer",
