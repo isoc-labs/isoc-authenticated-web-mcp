@@ -1,7 +1,10 @@
 # Rust service operations
 
-## Current development acceptance
+## Historical development acceptance (superseded)
 Endpoint https://browser.isoc.ooo/mcp, host dev-atlas. Candidate c43f11f runs as enabled isoc-web-development.service (debug build for owner testing). Its 24-hour limit was removed on 2026-11-28 KST; Restart=on-failure. The existing state directory and HTTPS address were retained. Two profiles survived restart, and the real ChatGPT MCP authenticated search/fetch succeeded without another login. The release build of that revision and its CI passed. Two independent encrypted profiles were observed; preserve them. This is not a production service.
+
+## Current production checkpoint — 2026-11-29
+Public endpoint https://browser.isoc.ooo/mcp is served by prod-atlas, isoc-web.service under the isoc-web account, with Nginx TLS and loopback 18544. Deployed main 9f53833991b674b1b81343d9fb0ad5dbbdf8059a; executable SHA-256 49c813535e0a5aab615bd987e722f8130a00747aae2ff7111c60723d875e86a1. Offline backup verified five files; three encrypted profiles survived cutover; old executable retained. Real ChatGPT and owner-reported Claude logout/re-authentication and original file authoring passed on this deployed revision. PR #8 has merged but is not deployed. See ROADMAP.md and Issue #4 for evidence and remaining acceptance. No configuration or state migration was required for the cutover.
 
 ## Configuration and deployment
 The binary listens on loopback only. The dedicated Nginx vhost terminates verified public TLS; never expose the backend port. Exact Host, configured callback and site origin policy apply. Use a non-root service user and private state. Inactive persistent unit and environment examples are under deploy/. Nginx example is config/nginx-rust-staging.example.conf. Do not install or enable the persistent unit or change public ingress until the approved candidate and cutover are ready.
