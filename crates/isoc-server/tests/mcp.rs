@@ -485,6 +485,17 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
             assert_eq!(meta.get("sha256"),Some(&json!(digest)));
             assert_eq!(meta.get("offset"),Some(&json!(offset)));
             assert_eq!(meta.get("total_bytes"),Some(&json!(expected.len())));
+            let payload_name = meta.get("payload_filename").unwrap().as_str().unwrap();
+            if meta.get("transfer_complete").unwrap().clone() == json!(true) {
+                assert_eq!(payload_name, meta.get("filename").unwrap().as_str().unwrap());
+            } else {
+                assert!(payload_name.ends_with(&format!(".{digest}.{offset}.bin")));
+            }
+            if let Some(next) = meta.get("next_offset").unwrap().as_u64() {
+                assert_eq!(meta.get("continuation").unwrap().clone(), json!({"url":url,"offset":next,"revision":digest}));
+            } else {
+                assert!(meta.get("continuation").unwrap().is_null());
+            }
             let items=wire.pointer("/result/content").and_then(Value::as_array).unwrap();
             let payload=items.iter().find_map(|item| {
                 if item.get("type")==Some(&json!("image")) {item.get("data").and_then(Value::as_str)}
@@ -494,6 +505,7 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
             assert_eq!(meta.get("chunk_sha256"),Some(&json!(format!("{:x}",Sha256::digest(&chunk)))));
             assert_eq!(meta.get("chunk_bytes"),Some(&json!(chunk.len())));
             let uri=meta.get("resource_uri").and_then(Value::as_str).unwrap();
+            assert!(uri.ends_with(payload_name));
             let (_,resource)=post(&app,"/mcp",HOST,Some(&a),None,rpc("resources/read",json!({"uri":uri}))).await;
             assert_eq!(STANDARD.decode(resource.pointer("/result/contents/0/blob").and_then(Value::as_str).unwrap()).unwrap(),chunk);
             bytes.extend_from_slice(&chunk);
@@ -619,6 +631,19 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
     assert_eq!(
         denied_file.pointer("/result/structuredContent/status"),
         Some(&json!("access_denied"))
+    );
+    let (_, missing) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke("fetch", json!({"url":format!("{SITE}/docs/missing.pdf")})),
+    )
+    .await;
+    assert_eq!(
+        missing.pointer("/result/structuredContent/status"),
+        Some(&json!("source_not_found"))
     );
     let (_, still_authenticated) = post(
         &app,

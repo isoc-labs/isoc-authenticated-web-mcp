@@ -29,3 +29,9 @@ Next action: qualify the final Rust-only candidate, prepare and verify the devel
 - [x] Implement typed source retrieval, HTML assets, MCP binary content and protected download.
 - [ ] Exact-candidate deterministic regression and independent review, client file-to-document E2E, CI. A prior development iteration passed integrated protocol/file reassembly and actual authoring (1280x720 PNG, 542863 bytes, SHA-256 6e19cc394729b62a5d3a6de15d3d72b344f48d4608c953ac3f25fcc06abe95eb, Word and PowerPoint embedded media identical).
 - [ ] Actual AI client file acquisition and document-authoring evidence; update public guide.
+
+## Client file usability (2026-11-29)
+- [x] Owner requested reducing manual transfer/assembly. Preserve existing five tools, 512 KiB payload and 16 MiB source limit, OAuth isolation.
+- [x] Add payload naming and continuation metadata, AI guidance, local verified assembly helper and fail-closed tests, scoped skin filtering and typed errors/retry hint.
+- [ ] Exact-candidate CI, integration and live-client acceptance on updated service; do not confuse prior live evidence with this candidate.
+- Owner-reported real-client evidence on prior deployed service: PNG/GIF and 3 PDF attachments, multi-chunk SHA-256, Word/PPT media equality, logout denial and reauthentication PASS. JPEG/SVG real sources and live bearer HTTP unverified; existing synthetic MIME/HTTP coverage retained. Used grant replay to be tested synthetically, not by reusing a real human link.

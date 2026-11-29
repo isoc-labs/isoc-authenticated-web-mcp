@@ -58,9 +58,16 @@ impl Error {
             Self::Site(SiteError::Content) => "unsupported_content",
             Self::Site(SiteError::AccessDenied) => "access_denied",
             Self::Site(SiteError::Size) => "size_limit_exceeded",
+            Self::Site(SiteError::NotFound) => "source_not_found",
+            Self::Site(SiteError::Transport) => "source_request_failed",
+            Self::Site(SiteError::Offset) => "invalid_continuation",
             _ => "error",
         };
-        json!({"status":status,"message":self.to_string()})
+        if status == "busy" {
+            json!({"status":status,"message":self.to_string(),"retry_after_seconds":2})
+        } else {
+            json!({"status":status,"message":self.to_string()})
+        }
     }
 }
 fn random() -> Result<String, Error> {

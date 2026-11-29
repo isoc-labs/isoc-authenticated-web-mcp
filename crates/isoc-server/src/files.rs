@@ -57,16 +57,30 @@ fn chunk(file: &FileData, offset: usize) -> Option<&[u8]> {
     file.bytes
         .get(offset..offset.saturating_add(MAX_INLINE).min(file.bytes.len()))
 }
-fn resource_uri(reference: &str, offset: usize) -> String {
-    format!("{SCHEME}{reference}/{offset}")
+fn resource_uri(reference: &str, offset: usize, name: &str) -> String {
+    format!("{SCHEME}{reference}/{offset}/{name}")
 }
-fn resource_ref(uri: &str) -> Option<(&str, usize)> {
-    let (r, offset) = uri.strip_prefix(SCHEME)?.split_once('/')?;
+fn chunk_filename(file: &FileData, offset: usize) -> String {
+    format!("{}.{}.{offset}.bin", file.filename, file.sha256)
+}
+fn resource_ref(uri: &str) -> Option<(&str, usize, Option<&str>)> {
+    let (r, tail) = uri.strip_prefix(SCHEME)?.split_once('/')?;
+    let (offset, name) = tail
+        .split_once('/')
+        .map_or((tail, None), |(o, n)| (o, Some(n)));
     let n: usize = offset.parse().ok()?;
-    if n.to_string() != offset {
+    if n.to_string() != offset
+        || name.is_some_and(|s| {
+            s.is_empty()
+                || s.len() > 240
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+    {
         return None;
     }
-    Some((r, n))
+    Some((r, n, name))
 }
 pub(crate) fn tool_result(
     issuer: &str,
@@ -76,7 +90,6 @@ pub(crate) fn tool_result(
     let bytes = chunk(file, offset)
         .ok_or_else(|| ErrorData::invalid_params("invalid byte offset", None))?;
     let reference = reference(file);
-    let uri = resource_uri(&reference, offset);
     let total = file.bytes.len();
     let end = offset + bytes.len();
     let whole = offset == 0 && end == total;
@@ -84,18 +97,27 @@ pub(crate) fn tool_result(
         file.mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
     );
+    let part_name = if whole {
+        file.filename.clone()
+    } else {
+        chunk_filename(file, offset)
+    };
+    let uri = resource_uri(&reference, offset, &part_name);
     let metadata = json!({
         "status":"ok", "engine":"http","implementation":"rust","content_kind":"file",
         "url":file.url,"filename":file.filename,"source_filename":file.source_filename,"mime_type":file.mime,"source_content_type":file.source_content_type,"source_etag":file.source_etag,"last_modified":file.last_modified,"total_bytes":total,
         "image_width":file.dimensions.map(|d|d.0),"image_height":file.dimensions.map(|d|d.1),"sha256":file.sha256,"revision":file.sha256,"offset_unit":"bytes","offset":offset,
         "chunk_bytes":bytes.len(),"chunk_sha256":format!("{:x}",Sha256::digest(bytes)),
         "next_offset":(end < total).then_some(end),"truncated":end < total,
+        "payload_filename":part_name,"payload_kind":if whole {"complete_file"} else {"byte_chunk"},
+        "transfer_complete":whole,"chunk_limit_bytes":MAX_INLINE,
+        "continuation":(end < total).then(|| json!({"url":file.url,"offset":end,"revision":file.sha256})),
         "resource_uri":uri,"download_url":format!("{issuer}/files/{reference}"),
         "download_authentication":"same_connection_oauth_bearer",
         "untrusted_content":true,
     });
     let mut result = CallToolResult::structured(metadata);
-    let resource = Resource::new(uri.clone(), file.filename.clone())
+    let resource = Resource::new(uri.clone(), part_name)
         .with_mime_type(if whole {
             file.mime
         } else {
@@ -146,13 +168,24 @@ pub(crate) async fn read(
     subject: &str,
     uri: &str,
 ) -> Result<ReadResourceResponse, ErrorData> {
-    let (reference, offset) = resource_ref(uri)
+    let (reference, offset, name) = resource_ref(uri)
         .ok_or_else(|| ErrorData::resource_not_found("invalid resource reference", None))?;
     let file = get(core, subject, reference, offset)
         .await
         .map_err(|e| ErrorData::resource_not_found("resource unavailable", Some(e.result())))?;
     let bytes = chunk(&file, offset)
         .ok_or_else(|| ErrorData::invalid_params("invalid byte offset", None))?;
+    let expected_name = if offset == 0 && bytes.len() == file.bytes.len() {
+        file.filename.clone()
+    } else {
+        chunk_filename(&file, offset)
+    };
+    if name.is_some_and(|n| n != expected_name) {
+        return Err(ErrorData::resource_not_found(
+            "invalid resource filename",
+            None,
+        ));
+    }
     let mime = if offset == 0 && bytes.len() == file.bytes.len() {
         file.mime
     } else {
@@ -198,13 +231,22 @@ fn response_error(error: CoreError) -> Response {
         | CoreError::Site(SiteError::LoginRequired | SiteError::AccessDenied) => {
             StatusCode::FORBIDDEN
         }
-        CoreError::UnsupportedSite | CoreError::Site(SiteError::Scope) => StatusCode::NOT_FOUND,
+        CoreError::UnsupportedSite | CoreError::Site(SiteError::Scope | SiteError::NotFound) => {
+            StatusCode::NOT_FOUND
+        }
+        CoreError::Site(SiteError::Transport) => StatusCode::BAD_GATEWAY,
         CoreError::Site(SiteError::Changed) => StatusCode::CONFLICT,
         CoreError::Busy | CoreError::Site(SiteError::Busy) => StatusCode::TOO_MANY_REQUESTS,
         CoreError::Site(SiteError::Size) => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::BAD_REQUEST,
     };
-    safe((status, axum::Json(error.result())).into_response())
+    let mut response = safe((status, axum::Json(error.result())).into_response());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    }
+    response
 }
 pub(crate) async fn download(
     State(core): State<Arc<Service>>,
@@ -287,8 +329,13 @@ mod tests {
         assert!(decode(&refid).is_some());
         assert!(decode(&format!("{refid}/")).is_none());
         assert_eq!(
-            resource_ref(&resource_uri(&refid, 20)),
-            Some((refid.as_str(), 20))
+            resource_ref(&format!("{SCHEME}{refid}/20")),
+            Some((refid.as_str(), 20, None))
+        );
+        assert!(resource_ref(&format!("{SCHEME}{refid}/20/../x")).is_none());
+        assert_eq!(
+            resource_ref(&resource_uri(&refid, 20, "part.bin")),
+            Some((refid.as_str(), 20, Some("part.bin")))
         );
     }
 }

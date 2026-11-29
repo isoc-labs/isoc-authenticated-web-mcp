@@ -20,6 +20,9 @@ pub enum SiteError {
     /// An individual protected resource is forbidden even though the site session is valid.
     #[error("source resource access denied")]
     AccessDenied,
+    /// The authorized source returned HTTP 404.
+    #[error("source resource not found")]
+    NotFound,
     /// Outbound request failed.
     #[error("site request failed")]
     Transport,

@@ -214,6 +214,9 @@ impl Session {
                 if status == 403 {
                     return Err(SiteError::AccessDenied);
                 }
+                if status == 404 && !login {
+                    return Err(SiteError::NotFound);
+                }
                 if status != 200 {
                     return Err(SiteError::Transport);
                 }
