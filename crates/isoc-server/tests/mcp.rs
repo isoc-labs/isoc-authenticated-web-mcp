@@ -651,6 +651,27 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
         missing.pointer("/result/structuredContent/status"),
         Some(&json!("source_not_found"))
     );
+    let (_, unavailable) = post(
+        &app,
+        "/mcp",
+        HOST,
+        Some(&a),
+        None,
+        invoke(
+            "fetch",
+            json!({"url":format!("{SITE}/docs/unavailable.pdf")}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        unavailable.pointer("/result/structuredContent/status"),
+        Some(&json!("source_request_failed"))
+    );
+    assert!(
+        unavailable
+            .pointer("/result/structuredContent/sha256")
+            .is_none()
+    );
     let (_, still_authenticated) = post(
         &app,
         "/mcp",

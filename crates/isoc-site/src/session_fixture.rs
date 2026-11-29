@@ -206,6 +206,7 @@ async fn handle(
         }
         ("GET", "/docs/denied.pdf") => response(403, "text/html", "Forbidden file", &[]),
         ("GET", "/docs/missing.pdf") => response(404, "text/html", "Missing file", &[]),
+        ("GET", "/docs/unavailable.pdf") => response(503, "text/html", "Service unavailable", &[]),
         ("GET", "/docs/fake.png") => response(200, "image/png", "<html>not a PNG</html>", &[]),
         ("GET", "/docs/redirect.png") => response(
             302,
