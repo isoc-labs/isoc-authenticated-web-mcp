@@ -669,3 +669,49 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
         "PASS authenticated HTTPS source → MCP wire image/resource → original file; range reassembly; unauthorized, independent connection, revision and logout rejection"
     );
 }
+
+#[tokio::test]
+async fn login_branding_and_same_origin_icon() {
+    let (app, _, _dir) = fixture();
+    for (path, content_type, marker) in [
+        ("/login", "text/html", "Destination website"),
+        ("/favicon.svg", "image/svg+xml", "ISOC Labs"),
+        ("/login.js", "application/javascript", "Sign-in complete"),
+        ("/login.css", "text/css", "authenticated"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert!(
+            headers["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(content_type)
+        );
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("img-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("form-action 'self'"));
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains(marker));
+        if path == "/login" {
+            assert!(body.contains("href=\"/favicon.svg\""));
+            assert!(body.contains("not the destination website"));
+            assert!(body.contains("operator controls the server and its encryption key"));
+            assert!(body.contains("Never share your sign-in link"));
+        }
+    }
+}
