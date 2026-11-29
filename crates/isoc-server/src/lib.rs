@@ -209,7 +209,7 @@ fn safe(mut response: Response) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
     response
 }
 async fn host(State(expected): State<String>, req: Request, next: Next) -> Response {
@@ -386,6 +386,15 @@ async fn css() -> Response {
             .into_response(),
     )
 }
+async fn favicon() -> Response {
+    safe(
+        (
+            [(header::CONTENT_TYPE, "image/svg+xml")],
+            include_str!("favicon.svg"),
+        )
+            .into_response(),
+    )
+}
 async fn health() -> Response {
     safe(Json(json!({"status":"ok","engine":"rust-http"})).into_response())
 }
@@ -434,6 +443,7 @@ pub fn router(core: Arc<Service>, provider: Arc<Provider>, clock: Arc<dyn Clock>
         .route("/login", get(login))
         .route("/login.js", get(js))
         .route("/login.css", get(css))
+        .route("/favicon.svg", get(favicon))
         .route("/handoff/redeem", post(redeem))
         .route("/handoff/action", post(action))
         .layer(DefaultBodyLimit::max(16 * 1024))

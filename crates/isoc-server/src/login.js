@@ -11,12 +11,13 @@ async function post(path, body) {
 }
 function render(data) {
   form.replaceChildren();
-  site.textContent = data.website || "";
+  site.textContent = data.website || "No destination available";
+  status.dataset.state = data.status;
   form.hidden = data.status !== "in_progress";
   cancel.hidden = form.hidden;
-  if (data.status === "authenticated") {status.textContent = "Signed in. Return to your AI chat and repeat your question."; return;}
+  if (data.status === "authenticated") {status.textContent = "✓ Sign-in complete. You can close this tab, return to your AI chat and ask your question again."; return;}
   if (data.status === "cancelled") {status.textContent = "Sign-in cancelled."; return;}
-  status.textContent = "Complete the website sign-in.";
+  status.textContent = "Complete the sign-in for the destination website above.";
   for (const field of data.fields || []) {
     const label = document.createElement("label");
     label.textContent = field.label;
@@ -33,7 +34,7 @@ async function run(action) {
   if (busy) return;
   busy=true;form.querySelectorAll("button").forEach(b=>b.disabled=true);cancel.disabled=true;
   try {render(await action());}
-  catch (_) {status.textContent="Unable to continue. Request a new sign-in link in your AI chat.";form.replaceChildren();form.hidden=true;cancel.hidden=true;}
+  catch (_) {status.dataset.state="error";site.textContent="No active sign-in request";status.textContent="Unable to continue. Request a new sign-in link in your AI chat.";form.replaceChildren();form.hidden=true;cancel.hidden=true;}
   finally {busy=false;cancel.disabled=false;}
 }
 form.addEventListener("submit",e=>{e.preventDefault();const values=Object.fromEntries(new FormData(form));form.querySelectorAll("input").forEach(i=>i.value="");run(()=>post("/handoff/action",{action:"submit",values}));});
