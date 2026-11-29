@@ -115,7 +115,7 @@ async fn handle(
         ("GET", "/docs/topic.htm") => response(
             200,
             "text/html",
-            "<title>Azure vTAP</title><main>Azure vTAP test fixture 한글<img src='diagram.png' alt='Network diagram'><a href='manual.pdf'>Manual</a><img src='https://outside.example.com/docs/out.png'><img src='/auth/secret.png'></main>",
+            "<title>Azure vTAP</title><main>Azure vTAP test fixture 한글<img src='diagram.png' alt='Network diagram'><img src='/docs/Skins/Default/Stylesheets/Images/transparent.gif' alt='Closed'><a href='manual.pdf'>Manual</a><img src='https://outside.example.com/docs/out.png'><img src='/auth/secret.png'></main>",
             &[],
         ),
         ("GET", "/docs/diagram.png") => Response::builder()
@@ -205,6 +205,7 @@ async fn handle(
                 .unwrap()
         }
         ("GET", "/docs/denied.pdf") => response(403, "text/html", "Forbidden file", &[]),
+        ("GET", "/docs/missing.pdf") => response(404, "text/html", "Missing file", &[]),
         ("GET", "/docs/fake.png") => response(200, "image/png", "<html>not a PNG</html>", &[]),
         ("GET", "/docs/redirect.png") => response(
             302,

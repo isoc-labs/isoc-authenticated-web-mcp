@@ -387,6 +387,11 @@ pub(crate) fn references(
             let Ok(url) = site.document_link(base, raw) else {
                 continue;
             };
+            // MadCap UI disclosure controls are not document images. Keep actual GIFs.
+            let path = url.path().to_ascii_lowercase();
+            if image && path.contains("/skins/") && path.ends_with("/transparent.gif") {
+                continue;
+            }
             let mime = path_extension(url.path());
             if !image && mime.is_none() && v.attr("download").is_none() && !v.attr("type").is_some_and(|m| canonical_mime(m).is_some()) {
                 continue;
