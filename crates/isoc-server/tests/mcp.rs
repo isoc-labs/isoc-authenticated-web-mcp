@@ -474,7 +474,7 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
         ("diagram.png","image/png",include_bytes!("../../isoc-site/tests/fixtures/diagram.png").as_slice()),
     ] {
         let url=format!("{SITE}/docs/{name}");
-        let mut offset=0;
+        let mut offset: usize=0;
         let mut bytes=Vec::new();
         let digest=format!("{:x}",Sha256::digest(expected));
         loop {
@@ -485,6 +485,12 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
             assert_eq!(meta.get("sha256"),Some(&json!(digest)));
             assert_eq!(meta.get("offset"),Some(&json!(offset)));
             assert_eq!(meta.get("total_bytes"),Some(&json!(expected.len())));
+            let expected_end = offset.saturating_add(isoc_site::MAX_INLINE).min(expected.len());
+            let whole = offset == 0 && expected_end == expected.len();
+            assert_eq!(meta.get("payload_complete"), Some(&json!(whole)));
+            assert_eq!(meta.get("transfer_complete"), Some(&json!(whole)));
+            assert_eq!(meta.get("is_final_chunk"), Some(&json!(expected_end == expected.len())));
+            assert_eq!(meta.get("truncated"), Some(&json!(expected_end < expected.len())));
             let payload_name = meta.get("payload_filename").unwrap().as_str().unwrap();
             if meta.get("transfer_complete").unwrap().clone() == json!(true) {
                 assert_eq!(payload_name, meta.get("filename").unwrap().as_str().unwrap());
