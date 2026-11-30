@@ -2,18 +2,18 @@
 
 Endpoint after a separately approved deployment: `https://browser.isoc.ooo/mcp`.
 Do not infer that the currently deployed endpoint has the new OAuth features.
-Use the separately designated test endpoint during acceptance.
+Active development-only acceptance endpoint: `https://browser-dev.isoc.ooo/mcp` (separate state; do not replace the production connector).
 
 | Client | Candidate setup | Qualification |
 |---|---|---|
 | ChatGPT | Add the remote MCP URL as a custom connector; approve in browser. | Prior release only; retest candidate. |
 | Claude | Add the URL as a custom connector; approve in browser. | Prior release only; retest candidate. |
-| Claude Code | `claude mcp add --transport http isoc-web <MCP_URL>`, then authenticate in `/mcp`. | 2.1.332: actual CLI OAuth login and MCP Connected in an isolated HTTPS fixture; public deployment retest pending. |
-| Codex | `codex mcp add isoc-web --url <MCP_URL>`, then `codex mcp login isoc-web` if needed. | 0.172.0: actual CLI OAuth login with both CIMD and DCR; tool invocation and public deployment retest pending. |
+| Claude Code | `claude mcp add --transport http isoc-web <MCP_URL>`, then authenticate in `/mcp`. | 2.1.332: actual CLI OAuth login and MCP Connected against the isolated fixture and public development HTTPS endpoint. |
+| Codex | `codex mcp add isoc-web --url <MCP_URL>`, then `codex mcp login isoc-web` if needed. | 0.172.0: actual CLI CIMD and DCR OAuth login against public development HTTPS; local logout passed with test-only file credential store. Tool invocation pending. |
 | Cursor | Add remote MCP URL in MCP settings. | Exact mixed Cursor web/native registration policy tested; actual client pending. |
 | VS Code | Add HTTP server with `type: http` and `url: <MCP_URL>` in MCP configuration. | Public CIMD metadata and registered callbacks accepted; actual IDE pending. |
 | Gemini CLI | Configure an MCP server with `httpUrl: <MCP_URL>`; use `/mcp auth isoc-web` when needed. | 0.71.1: actual configuration added; untrusted-workspace policy disabled connection. OAuth pending in an authorized workspace. |
-| MCP Inspector | Select Streamable HTTP and enter MCP URL; use its OAuth flow. | 2.17.0: actual mcpdo CLI OAuth, tools/list and auth_status against isolated HTTPS fixture. |
+| MCP Inspector | Select Streamable HTTP and enter MCP URL; use its OAuth flow. | 2.17.0: actual mcpdo CLI OAuth, tools/list and auth_status against isolated fixture and public development HTTPS. |
 
 The server supports DCR, configured public client IDs, and public-client CIMD with S256 PKCE. It does not support every client authentication method, arbitrary HTTP redirects, wildcard callback domains or arbitrary CIMD URL syntax. See [OAuth integration](OAUTH_INTEGRATION.md) for the precise profile. Client versions and host UI may change; consult the vendor documentation.
 
