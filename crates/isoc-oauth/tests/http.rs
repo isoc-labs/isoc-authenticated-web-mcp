@@ -129,6 +129,18 @@ async fn start_consent(a: &App, client: &str) -> (String, String) {
     let id = qp(&loc, "request").unwrap();
     let page = send(a, get(&loc)).await;
     assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("<main>"));
+    assert!(page.body.contains("ISOC Labs"));
+    assert!(page.body.contains("color-scheme:light dark"));
+    assert!(page.body.contains("Before you continue"));
+    assert!(page.body.contains("Encryption at rest does not stop"));
+    assert!(page.body.contains("name=\"decision\" value=\"approve\""));
+    assert!(page.body.contains("name=\"decision\" value=\"deny\""));
+    assert!(page.body.contains("method=\"post\" action=\"/connect\""));
+    assert_eq!(
+        page.header("content-security-policy"),
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'"
+    );
     let set = page.header("set-cookie");
     let cookie = set.split(';').next().unwrap().to_owned();
     (id, cookie)
