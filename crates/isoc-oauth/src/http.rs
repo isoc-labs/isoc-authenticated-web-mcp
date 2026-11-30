@@ -465,19 +465,65 @@ fn html_escape(s: &str) -> String {
 
 fn consent_html(host: &str, request: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Connect an AI client</title>\
-<style>body{{font:16px system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}button{{font:inherit;padding:.6rem 1.2rem;margin-right:.5rem}}ul{{padding-left:1.2rem}}</style></head><body>\
-<h1>Connect an AI client</h1>\
-<p>The AI client at <strong>{host}</strong> asks to use this server to search and fetch documents from websites <em>you</em> sign in to.</p>\
-<ul>\
-<li>You are never asked for a password in the AI chat. Sign-in happens on a page served by this server.</li>\
-<li>This server relays the credentials you enter to the website and stores session cookies encrypted on its disk. It does not store your passwords.</li>\
-<li>The operator of this server controls its infrastructure. Encryption at rest does not stop the operator from accessing session data.</li>\
-<li>Approving lets this AI connection use website sign-ins you complete later. Other connections never share them.</li>\
-<li>You can disconnect at any time, which deletes the saved website sessions.</li>\
-</ul>\
-<form method=\"post\" action=\"/connect\"><input type=\"hidden\" name=\"request\" value=\"{request}\">\
-<button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form></body></html>",
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect an AI client | ISOC Authenticated Web MCP</title>
+<style>
+:root {{ color-scheme:light dark; font-family:system-ui,sans-serif; }}
+body {{margin:0;background:light-dark(#f5f7fb,#12151b);color:light-dark(#182130,#e8edf5);}}
+main {{box-sizing:border-box;max-width:40rem;margin:clamp(1rem,5vh,3rem) auto;padding:clamp(1.25rem,4vw,2rem);background:light-dark(#fff,#1b2029);border:1px solid light-dark(#dbe2ed,#343c49);border-radius:1rem;}}
+.brand {{display:flex;align-items:center;gap:.75rem;margin-bottom:1.5rem;}}
+.brand strong,.brand span {{display:block;}}
+.brand span,.eyebrow,footer {{font-size:.875rem;color:light-dark(#526176,#b4c0d3);}}
+h1 {{font-size:1.55rem;line-height:1.25;margin:0 0 .75rem;}}
+p {{line-height:1.55;overflow-wrap:anywhere;}}
+.security {{border-top:1px solid light-dark(#dbe2ed,#343c49);margin-top:1.5rem;padding-top:1rem;font-size:.9rem;}}
+.security h2 {{font-size:1rem;margin:0;}}
+footer {{margin-top:1.25rem;}}
+a {{color:light-dark(#1f59e0,#a8c5ff);}}
+button {{font:inherit;padding:.65rem 1rem;margin-top:1rem;cursor:pointer;border-radius:.4rem;}}
+@media(max-width:42rem) {{main {{margin:1rem;}}}}
+ul {{padding-left:1.2rem;line-height:1.55;}}
+li + li {{margin-top:.65rem;}}
+.actions {{display:flex;flex-wrap:wrap;gap:.75rem;}}
+button[value="approve"] {{background:#1f59e0;color:#fff;border:1px solid #1f59e0;}}
+button[value="deny"] {{background:light-dark(#fff,#1b2029);color:inherit;border:1px solid light-dark(#cbd5e1,#455062);}}
+button:focus-visible {{outline:2px solid light-dark(#1f59e0,#a8c5ff);outline-offset:3px;}}
+.brand svg {{flex-shrink:0;}}
+</style>
+</head>
+<body>
+<main>
+<header class="brand"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="#1F59E0"/>
+  <circle cx="20" cy="21" r="4" fill="#DCE7FF"/>
+  <circle cx="44" cy="21" r="4" fill="#DCE7FF"/>
+  <circle cx="32" cy="45" r="4" fill="#FF9B1D"/>
+  <path d="M23.5 24.5 30 41M40.5 24.5 34 41M24 21h16" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+</svg><div><strong>ISOC Labs</strong><span>Authenticated Web MCP</span></div></header>
+<h1>Connect an AI client</h1>
+<p>The AI client at <strong>{host}</strong> asks to use this server to search and fetch documents from websites <em>you</em> sign in to.</p>
+<section class="security" aria-labelledby="security-heading">
+<h2 id="security-heading">Before you continue</h2>
+<ul>
+<li>You are never asked for a password in the AI chat. Sign-in happens on a page served by this server.</li>
+<li>This server relays the credentials you enter to the website and stores session cookies encrypted on its disk. It does not store your passwords.</li>
+<li>The operator of this server controls its infrastructure. Encryption at rest does not stop the operator from accessing session data.</li>
+<li>Approving lets this AI connection use website sign-ins you complete later. Other connections never share them.</li>
+<li>You can disconnect at any time, which deletes the saved website sessions.</li>
+</ul>
+</section>
+<form class="actions" method="post" action="/connect">
+<input type="hidden" name="request" value="{request}">
+<button type="submit" name="decision" value="approve">Approve</button>
+<button type="submit" name="decision" value="deny">Deny</button>
+</form>
+</main>
+</body>
+</html>"##,
         host = html_escape(host),
         request = html_escape(request),
     )
