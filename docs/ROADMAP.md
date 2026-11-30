@@ -61,7 +61,7 @@ Historical next action (superseded): qualify the final Rust-only candidate, prep
 Owner-approved development scope; no production changes without separate approval.
 - [x] P1: Native loopback DCR, legacy web regressions, variable port only at authorization, exact token redirect binding, consent CSP and malicious URI tests. Focused OAuth tests 33/33 PASS, Clippy and formatting PASS; actual browser/CLI and full workspace CI remain pending (P4/P5).
 - [x] P2: Shared registry and configurable HTTPS trust policy; retain legacy SQLite rows and tokens without schema migration. Focused OAuth tests 36/36 and Clippy PASS; real-client requalification pending.
-- [ ] P3: Pre-registration (implemented and focused tests PASS) and CIMD (MCP 2026-07-28), bounded SSRF-safe metadata retrieval and cache. Advertise support only after implementation and verification; retain legacy DCR.
+- [x] P3: Pre-registration and public-client CIMD (MCP 2026-07-28 / IETF draft-03), bounded exact-origin HTTPS discovery, public DNS/IP filtering, metadata identity and redirect validation, cache and consent metadata-domain display. OAuth/net/HTTP tests 52/52 PASS including seeded valid-metadata router lifecycle; public metadata transport and actual client qualification pending P5. DCR remains available.
 - [ ] P4: OAuth security review, resource binding, PKCE S256, token rotation/revocation, registration limits, consent and isolation; full regression and CI.
 - [ ] P5: Real-client matrix: ChatGPT, Claude, Claude Code, Codex, Cursor, VS Code, Gemini CLI and MCP Inspector. Record actual versions and end-to-end results; other clients are not certified by synthetic tests.
 - [ ] P6: EN/KR guides, exact-candidate acceptance, backup/rollback and separately approved deployment.

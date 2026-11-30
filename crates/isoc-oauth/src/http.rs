@@ -1,5 +1,6 @@
 //! HTTP endpoints of the authorization server.
 
+use crate::cimd::CimdRegistry;
 use crate::provider::SCOPE;
 use crate::util::{native_callback, redirect_url};
 use crate::{AuthorizeRequest, Clock, CodeExchange, OAuthError, Provider, RefreshExchange};
@@ -29,6 +30,7 @@ struct App {
     authority: String,
     limiter: Mutex<HashMap<&'static str, (i64, u32)>>,
     on_ended: EndedHook,
+    cimd: CimdRegistry,
 }
 
 impl App {
@@ -64,6 +66,15 @@ pub fn router(provider: Arc<Provider>, clock: Arc<dyn Clock>) -> Router {
 
 /// Build the router; `on_ended` runs (to completion) before a revocation is acknowledged.
 pub fn router_with(provider: Arc<Provider>, clock: Arc<dyn Clock>, on_ended: EndedHook) -> Router {
+    router_with_registry(provider, clock, on_ended, CimdRegistry::default())
+}
+
+fn router_with_registry(
+    provider: Arc<Provider>,
+    clock: Arc<dyn Clock>,
+    on_ended: EndedHook,
+    cimd: CimdRegistry,
+) -> Router {
     let issuer = provider.config().issuer.clone();
     let authority = issuer
         .split_once("://")
@@ -76,6 +87,7 @@ pub fn router_with(provider: Arc<Provider>, clock: Arc<dyn Clock>, on_ended: End
         authority,
         limiter: Mutex::new(HashMap::new()),
         on_ended,
+        cimd,
     });
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(as_metadata))
@@ -284,6 +296,7 @@ async fn as_metadata(State(app): State<Arc<App>>) -> Response {
             "authorization_endpoint": format!("{iss}/authorize"),
             "token_endpoint": format!("{iss}/token"),
             "registration_endpoint": format!("{iss}/register"),
+            "client_id_metadata_document_supported": true,
             "revocation_endpoint": format!("{iss}/revoke"),
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -397,17 +410,32 @@ async fn authorize(State(app): State<Arc<App>>, uri: Uri) -> Response {
         return text(StatusCode::BAD_REQUEST, "invalid_request");
     };
     // Until the redirect URI is proven to belong to the client, errors are shown here, never redirected.
-    let (cid, ruri) = (client_id.clone(), redirect_uri.clone());
-    match blocking(&app, move |p| p.redirect_registered(&cid, &ruri)).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return text(
-                StatusCode::BAD_REQUEST,
-                "unknown client or unregistered redirect_uri",
-            );
+    let metadata = if client_id.starts_with("https://") {
+        match app.cimd.resolve(app.provider.config(), &client_id).await {
+            Ok(client) if client.matches(&client_id, &redirect_uri) => Some(client),
+            Ok(_) => return text(StatusCode::BAD_REQUEST, "unregistered redirect_uri"),
+            Err(OAuthError::Busy(_)) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "client metadata discovery unavailable",
+                );
+            }
+            Err(_) => return text(StatusCode::BAD_REQUEST, "invalid_client metadata"),
         }
-        Err(e) => return oauth_error(&e),
-    }
+    } else {
+        let (cid, ruri) = (client_id.clone(), redirect_uri.clone());
+        match blocking(&app, move |p| p.redirect_registered(&cid, &ruri)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return text(
+                    StatusCode::BAD_REQUEST,
+                    "unknown client or unregistered redirect_uri",
+                );
+            }
+            Err(e) => return oauth_error(&e),
+        }
+        None
+    };
     let req = AuthorizeRequest {
         client_id,
         redirect_uri: redirect_uri.clone(),
@@ -418,7 +446,11 @@ async fn authorize(State(app): State<Arc<App>>, uri: Uri) -> Response {
         state: q.get("state").cloned(),
         resource: q.get("resource").cloned(),
     };
-    match blocking(&app, move |p| p.begin_authorize(&req)).await {
+    match blocking(&app, move |p| {
+        p.begin_authorize_resolved(&req, metadata.as_ref())
+    })
+    .await
+    {
         Ok(id) => found(&format!("/connect?request={id}")),
         Err(e) => {
             let mut pairs = vec![("error", error_code(&e))];
@@ -470,7 +502,11 @@ fn html_escape(s: &str) -> String {
         .collect()
 }
 
-fn consent_html(host: &str, request: &str) -> String {
+fn consent_html(host: &str, request: &str, metadata_host: Option<&str>) -> String {
+    let metadata_notice = metadata_host.map_or_else(String::new, |domain| format!(
+        "<p>Client metadata domain: <strong>{}</strong>. This does not verify the identity of a local application. Approve only the connection you initiated.",
+        html_escape(domain)
+    ) + "</p>");
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -513,6 +549,7 @@ button:focus-visible {{outline:2px solid light-dark(#1f59e0,#a8c5ff);outline-off
 </svg><div><strong>ISOC Labs</strong><span>Authenticated Web MCP</span></div></header>
 <h1>Connect an AI client</h1>
 <p>The AI client at <strong>{host}</strong> asks to use this server to search and fetch documents from websites <em>you</em> sign in to.</p>
+{metadata_notice}
 <section class="security" aria-labelledby="security-heading">
 <h2 id="security-heading">Before you continue</h2>
 <ul>
@@ -566,7 +603,11 @@ async fn connect_page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri)
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
         .collect();
-    let mut r = (StatusCode::OK, consent_html(&host, &request)).into_response();
+    let mut r = (
+        StatusCode::OK,
+        consent_html(&host, &request, view.metadata_host.as_deref()),
+    )
+        .into_response();
     let h = r.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -742,5 +783,200 @@ async fn revoke(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) ->
             r
         }
         Err(e) => oauth_error(&e),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cimd_http_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+    const ISS: &str = "https://browser.example.org";
+    const RES: &str = "https://browser.example.org/mcp";
+    const HOST: &str = "browser.example.org";
+    const ID: &str = "https://client.example.org/oauth/metadata.json";
+    const REDIRECT: &str = "http://127.0.0.1:52341/oauth/callback";
+    const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    async fn get(router: &Router, path: &str) -> Response {
+        router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn post(
+        router: &Router,
+        path: &str,
+        params: &[(&str, &str)],
+        cookie: Option<&str>,
+    ) -> Response {
+        let mut builder = Request::post(path)
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            builder = builder
+                .header("cookie", cookie)
+                .header("origin", "null")
+                .header("sec-fetch-site", "same-origin");
+        }
+        let body = serde_urlencoded::to_string(params).unwrap();
+        router
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn url(id: &str, redirect: &str, challenge: &str) -> String {
+        let q = serde_urlencoded::to_string([
+            ("client_id", id),
+            ("redirect_uri", redirect),
+            ("response_type", "code"),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "fixture"),
+            ("resource", RES),
+        ])
+        .unwrap();
+        format!("/authorize?{q}")
+    }
+
+    async fn body(response: Response) -> String {
+        String::from_utf8(
+            to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn metadata_client_authorize_consent_exchange_refresh_and_revoke() {
+        let cfg = crate::Config::new(ISS, RES);
+        let clock = Arc::new(crate::SystemClock);
+        let provider = Arc::new(Provider::open(None, cfg.clone(), clock.clone()).unwrap());
+        let registry = CimdRegistry::default();
+        let doc = json!({"client_id":ID,"redirect_uris":["http://127.0.0.1:8765/oauth/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
+        registry
+            .seed_fixture(&cfg, ID, &serde_json::to_vec(&doc).unwrap())
+            .unwrap();
+        let router = router_with_registry(provider.clone(), clock, Arc::new(|_| {}), registry);
+        let challenge =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+        let discovery = get(&router, "/.well-known/oauth-authorization-server").await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body(discovery).await)
+                .unwrap()
+                .get("client_id_metadata_document_supported"),
+            Some(&Value::Bool(true))
+        );
+        for (id, redirect) in [
+            (ID, "http://127.0.0.1:52341/other"),
+            ("https://127.1/doc", REDIRECT),
+        ] {
+            let r = get(&router, &url(id, redirect, &challenge)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            assert!(!r.headers().contains_key(header::LOCATION));
+        }
+        let r = get(&router, &url(ID, REDIRECT, &challenge)).await;
+        assert_eq!(r.status(), StatusCode::FOUND);
+        let loc = r.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+        let request = loc.strip_prefix("/connect?request=").unwrap();
+        let page = get(&router, loc).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(
+            page.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("http://127.0.0.1:52341;")
+        );
+        let cookie = page
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let html = body(page).await;
+        assert!(html.contains("Client metadata domain: <strong>client.example.org</strong>"));
+        assert!(html.contains("does not verify the identity of a local application"));
+        let decided = post(
+            &router,
+            "/connect",
+            &[("request", request), ("decision", "approve")],
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(decided.status(), StatusCode::FOUND);
+        let location = decided
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let query = location.strip_prefix(&format!("{REDIRECT}?")).unwrap();
+        let params: HashMap<String, String> = serde_urlencoded::from_str(query).unwrap();
+        assert_eq!(params.get("iss").map(String::as_str), Some(ISS));
+        let code = params.get("code").unwrap();
+        let exchange = post(
+            &router,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", ID),
+                ("code", code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+                ("resource", RES),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(exchange.status(), StatusCode::OK);
+        let token: Value = serde_json::from_str(&body(exchange).await).unwrap();
+        let access = token.get("access_token").unwrap().as_str().unwrap();
+        let refresh = token.get("refresh_token").unwrap().as_str().unwrap();
+        assert!(provider.verify(access).is_ok());
+        let rotated = post(
+            &router,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", ID),
+                ("refresh_token", refresh),
+                ("resource", RES),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(rotated.status(), StatusCode::OK);
+        let token: Value = serde_json::from_str(&body(rotated).await).unwrap();
+        let access = token.get("access_token").unwrap().as_str().unwrap();
+        let refresh = token.get("refresh_token").unwrap().as_str().unwrap();
+        let revoked = post(
+            &router,
+            "/revoke",
+            &[("client_id", ID), ("token", refresh)],
+            None,
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert!(provider.verify(access).is_err());
     }
 }

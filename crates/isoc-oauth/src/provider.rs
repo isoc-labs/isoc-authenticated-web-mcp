@@ -1,5 +1,6 @@
 //! SQLite-backed provider. All operations hold one lock, so each is atomic.
 
+use crate::cimd::CimdClient;
 use crate::registry::{matches_redirect, validate_config};
 use crate::util::{
     callback_host, callback_origin, ct_eq, digest, pkce_matches, random_id, random_token,
@@ -26,6 +27,7 @@ CREATE INDEX IF NOT EXISTS tokens_subject ON tokens(subject);
 
 struct Pending {
     client_id: String,
+    metadata_host: Option<String>,
     redirect_uri: String,
     challenge: String,
     scope: String,
@@ -204,13 +206,24 @@ impl Provider {
 
     /// Validate an authorization request and open a consent request; returns its opaque id.
     pub fn begin_authorize(&self, req: &AuthorizeRequest) -> Result<String, OAuthError> {
+        self.begin_authorize_resolved(req, None)
+    }
+
+    pub(crate) fn begin_authorize_resolved(
+        &self,
+        req: &AuthorizeRequest,
+        metadata: Option<&CimdClient>,
+    ) -> Result<String, OAuthError> {
         let now = self.clock.now();
         let mut g = self.lock()?;
         purge(&mut g, &self.cfg, now)?;
-        if !self
-            .client_redirect_matches(&g.db, &req.client_id, &req.redirect_uri)?
-            .ok_or(OAuthError::InvalidClient)?
-        {
+        let matched = if let Some(client) = metadata {
+            client.matches(&req.client_id, &req.redirect_uri)
+        } else {
+            self.client_redirect_matches(&g.db, &req.client_id, &req.redirect_uri)?
+                .ok_or(OAuthError::InvalidClient)?
+        };
+        if !matched {
             return Err(OAuthError::InvalidRequest(
                 "redirect_uri does not match registration",
             ));
@@ -257,6 +270,7 @@ impl Provider {
             id.clone(),
             Pending {
                 client_id: req.client_id.clone(),
+                metadata_host: metadata.map(|m| m.host().to_owned()),
                 redirect_uri: req.redirect_uri.clone(),
                 challenge: req.code_challenge.clone(),
                 scope: SCOPE.to_owned(),
@@ -285,12 +299,14 @@ impl Provider {
                 Ok(ConsentView {
                     callback_host,
                     callback_origin,
+                    metadata_host: p.metadata_host.clone(),
                     new_browser_secret: Some(secret),
                 })
             }
             (Some(bound), Some(secret)) if ct_eq(bound, &digest(secret)) => Ok(ConsentView {
                 callback_host,
                 callback_origin,
+                metadata_host: p.metadata_host.clone(),
                 new_browser_secret: None,
             }),
             _ => Err(OAuthError::AccessDenied(

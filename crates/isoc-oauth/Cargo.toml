@@ -11,6 +11,8 @@ description = "Accountless OAuth 2.1 authorization server for MCP connections"
 workspace = true
 
 [dependencies]
+isoc-net = { path = "../isoc-net", version = "0.1.0" }
+isoc-http = { path = "../isoc-http", version = "0.1.0" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,7 +24,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 
 [dev-dependencies]

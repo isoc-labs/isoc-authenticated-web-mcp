@@ -166,6 +166,8 @@ pub struct ConsentView {
     pub callback_host: String,
     /// Exact validated callback origin for the consent form policy.
     pub callback_origin: String,
+    /// Metadata document host, only for CIMD clients (not proof of process identity).
+    pub metadata_host: Option<String>,
     /// Secret to place in the browser-binding cookie; set on the first view only.
     pub new_browser_secret: Option<String>,
 }
@@ -214,6 +216,7 @@ pub struct TokenPair {
     pub scope: String,
 }
 
+mod cimd;
 mod http;
 mod provider;
 mod util;
