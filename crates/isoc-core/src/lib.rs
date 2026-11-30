@@ -823,5 +823,38 @@ mod tests {
         assert!(svc.lock().unwrap().grants.is_empty());
         svc.logout(&b, &other_origin).unwrap();
         assert!(profiles.load(&b, &other_origin).unwrap().is_none());
+
+        // A reused refresh invalidates exactly its connection and the reaper removes
+        // encrypted profiles and outstanding grants; another connection is preserved.
+        let (c, tc) = connect();
+        profiles.save(&c, &origin, b"replay fixture").unwrap();
+        profiles.save(&b, &origin, b"independent fixture").unwrap();
+        svc.authenticate(&c, &origin).unwrap();
+        let refresh = isoc_oauth::RefreshExchange {
+            client_id: client.client_id.clone(),
+            refresh_token: tc.refresh_token,
+            resource: Some(res.clone()),
+        };
+        let rotated = provider.exchange_refresh(&refresh).unwrap();
+        assert_eq!(provider.verify(&rotated.access_token).unwrap(), c);
+        assert!(provider.exchange_refresh(&refresh).is_err());
+        assert!(provider.verify(&rotated.access_token).is_err());
+        assert!(matches!(
+            svc.authenticate(&c, &origin),
+            Err(Error::Unauthorized)
+        ));
+        svc.reap().unwrap();
+        assert!(profiles.load(&c, &origin).unwrap().is_none());
+        assert_eq!(
+            profiles.load(&b, &origin).unwrap(),
+            Some(b"independent fixture".to_vec())
+        );
+        assert!(
+            !svc.lock()
+                .unwrap()
+                .grants
+                .values()
+                .any(|grant| grant.pair.0 == c)
+        );
     }
 }

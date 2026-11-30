@@ -739,6 +739,7 @@ async fn token(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> 
             let req = RefreshExchange {
                 client_id,
                 refresh_token,
+                resource: p.get("resource").cloned(),
             };
             blocking(&app, move |pr| pr.exchange_refresh(&req)).await
         }
@@ -953,6 +954,26 @@ mod cimd_http_tests {
         let access = token.get("access_token").unwrap().as_str().unwrap();
         let refresh = token.get("refresh_token").unwrap().as_str().unwrap();
         assert!(provider.verify(access).is_ok());
+        let bad_resource = post(
+            &router,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", ID),
+                ("refresh_token", refresh),
+                ("resource", "https://foreign.example.org/mcp"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(bad_resource.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body(bad_resource).await)
+                .unwrap()
+                .get("error")
+                .and_then(Value::as_str),
+            Some("invalid_target")
+        );
         let rotated = post(
             &router,
             "/token",

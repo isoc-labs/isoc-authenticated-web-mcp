@@ -201,6 +201,8 @@ pub struct RefreshExchange {
     pub client_id: String,
     /// `refresh_token`.
     pub refresh_token: String,
+    /// Optional RFC 8707 resource; omission uses the sole configured resource.
+    pub resource: Option<String>,
 }
 
 /// Issued tokens.

@@ -436,6 +436,7 @@ fn tokens_expire_and_refresh_rotates_without_extending_the_connection() {
         h.p.exchange_refresh(&RefreshExchange {
             client_id: client.into(),
             refresh_token: tok.into(),
+            resource: None,
         })
     };
     let other = h.client();
@@ -448,10 +449,6 @@ fn tokens_expire_and_refresh_rotates_without_extending_the_connection() {
         h.p.verify(&t2.access_token).unwrap(),
         subject,
         "same connection"
-    );
-    assert!(
-        rf(&t.refresh_token, &c.client_id).is_err(),
-        "old refresh token is dead"
     );
     assert!(h.p.verify(&t.access_token).is_err());
     // absolute lifetime: refreshing never pushes the connection past 30 days
@@ -484,7 +481,8 @@ fn restart_restores_connections() {
     assert!(
         h.p.exchange_refresh(&RefreshExchange {
             client_id: c.client_id,
-            refresh_token: t.refresh_token
+            refresh_token: t.refresh_token,
+            resource: None,
         })
         .is_ok()
     );
@@ -514,7 +512,8 @@ fn revocation_needs_no_client_secret_and_only_works_for_the_owning_client() {
     assert!(
         h.p.exchange_refresh(&RefreshExchange {
             client_id: c.client_id.clone(),
-            refresh_token: t.refresh_token
+            refresh_token: t.refresh_token,
+            resource: None,
         })
         .is_err()
     );
@@ -780,4 +779,70 @@ fn static_config_rejects_colliding_ids_and_unsafe_redirects() {
     };
     cfg.static_clients = vec![entry.clone(), entry];
     assert!(Provider::open(None, cfg, Arc::new(SystemClock)).is_err());
+}
+
+#[test]
+fn refresh_replay_revokes_only_the_owning_family_after_restart() {
+    let mut h = H::new();
+    let c = h.client();
+    let other = h.client();
+    let t = connect(&h, &c);
+    let unrelated = connect(&h, &c);
+    let subject = h.p.verify(&t.access_token).unwrap();
+    let req = RefreshExchange {
+        client_id: c.client_id.clone(),
+        refresh_token: t.refresh_token.clone(),
+        resource: Some(RES.into()),
+    };
+    let mut wrong_resource = req.clone();
+    wrong_resource.resource = Some("https://foreign.example.org/mcp".into());
+    assert!(matches!(
+        h.p.exchange_refresh(&wrong_resource),
+        Err(OAuthError::InvalidTarget)
+    ));
+    let rotated = h.p.exchange_refresh(&req).unwrap();
+    h.reopen(Config::new(ISS, RES));
+    let mut wrong_client = req.clone();
+    wrong_client.client_id = other.client_id;
+    assert!(h.p.exchange_refresh(&wrong_client).is_err());
+    assert!(h.p.verify(&rotated.access_token).is_ok());
+    assert!(h.p.exchange_refresh(&req).is_err());
+    assert!(h.p.verify(&rotated.access_token).is_err());
+    assert!(!h.p.subject_active(&subject).unwrap());
+    assert!(h.p.verify(&unrelated.access_token).is_ok());
+    assert!(h.p.reap().unwrap().contains(&subject));
+    assert!(
+        h.p.exchange_refresh(&RefreshExchange {
+            client_id: c.client_id,
+            refresh_token: rotated.refresh_token,
+            resource: None
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn legacy_store_adopts_resource_without_losing_tokens_and_rejects_rebinding() {
+    let mut h = H::new();
+    let c = h.client();
+    let t = connect(&h, &c);
+    let subject = h.p.verify(&t.access_token).unwrap();
+    // Synthetic legacy database: the old schema did not have these additive tables.
+    let path = h.dir.path().join("oauth.sqlite");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch("DROP TABLE provider_identity; DROP TABLE spent_refresh;")
+        .unwrap();
+    drop(legacy);
+    h.reopen(Config::new(ISS, RES));
+    assert_eq!(h.p.verify(&t.access_token).unwrap(), subject);
+    assert!(matches!(
+        Provider::open(
+            Some(&path),
+            Config::new(ISS, "https://foreign.example.org/mcp"),
+            h.clock.clone()
+        ),
+        Err(OAuthError::InvalidTarget)
+    ));
+    assert!(h.p.verify(&t.access_token).is_ok());
 }

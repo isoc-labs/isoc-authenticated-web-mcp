@@ -17,12 +17,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) const SCOPE: &str = "web:read";
+const MAX_REFRESH_ROTATIONS: i64 = 4096;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS clients(client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL, created INTEGER NOT NULL, connected_at INTEGER);
 CREATE TABLE IF NOT EXISTS codes(digest TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, subject TEXT NOT NULL, scope TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS connections(subject TEXT PRIMARY KEY, client_id TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, scope TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens(digest TEXT PRIMARY KEY, kind TEXT NOT NULL, subject TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tokens_subject ON tokens(subject);
+CREATE TABLE IF NOT EXISTS spent_refresh(digest TEXT PRIMARY KEY, subject TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS spent_refresh_subject ON spent_refresh(subject);
+CREATE INDEX IF NOT EXISTS spent_refresh_expires ON spent_refresh(expires);
+CREATE TABLE IF NOT EXISTS provider_identity(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), issuer TEXT NOT NULL, resource TEXT NOT NULL);
 ";
 
 struct Pending {
@@ -87,7 +92,7 @@ impl Provider {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, OAuthError> {
         validate_config(&config)?;
-        let conn = match path {
+        let mut conn = match path {
             Some(p) => {
                 std::fs::OpenOptions::new()
                     .create(true)
@@ -105,6 +110,26 @@ impl Provider {
         conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA synchronous=FULL;")
             .map_err(db)?;
         conn.execute_batch(SCHEMA).map_err(db)?;
+        {
+            // An existing DB is adopted into its configured singleton resource once.
+            // Refuse reopening the same token store under a different issuer/audience.
+            let tx = conn.transaction().map_err(db)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO provider_identity(singleton, issuer, resource) VALUES (1, ?1, ?2)",
+                params![config.issuer, config.resource],
+            ).map_err(db)?;
+            let bound: (String, String) = tx
+                .query_row(
+                    "SELECT issuer, resource FROM provider_identity WHERE singleton=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(db)?;
+            if bound != (config.issuer.clone(), config.resource.clone()) {
+                return Err(OAuthError::InvalidTarget);
+            }
+            tx.commit().map_err(db)?;
+        }
         Ok(Self {
             inner: Mutex::new(Inner {
                 db: conn,
@@ -421,6 +446,13 @@ impl Provider {
 
     /// Exchange a refresh token (rotating; the connection lifetime is not extended).
     pub fn exchange_refresh(&self, req: &RefreshExchange) -> Result<TokenPair, OAuthError> {
+        if req
+            .resource
+            .as_deref()
+            .is_some_and(|r| r != self.cfg.resource)
+        {
+            return Err(OAuthError::InvalidTarget);
+        }
         let now = self.clock.now();
         let mut g = self.lock()?;
         purge(&mut g, &self.cfg, now)?;
@@ -435,8 +467,45 @@ impl Provider {
             )
             .optional()
             .map_err(db)?;
-        let (subject, scope, expires) =
-            row.ok_or(OAuthError::InvalidGrant("refresh token invalid or expired"))?;
+        let Some((subject, scope, expires)) = row else {
+            let replayed: Option<String> = tx.query_row(
+                "SELECT c.subject FROM spent_refresh s JOIN connections c ON c.subject=s.subject WHERE s.digest=?1 AND c.client_id=?2 AND c.expires>?3",
+                params![digest(&req.refresh_token), req.client_id, now],
+                |r| r.get(0),
+            ).optional().map_err(db)?;
+            if let Some(subject) = replayed {
+                // RFC 9700: reuse of a spent refresh invalidates this connection's token
+                // family, not other connections belonging to the same public client.
+                // Leave the expired connection row for normal encrypted-profile reaping.
+                tx.execute(
+                    "UPDATE connections SET expires=?2 WHERE subject=?1",
+                    params![subject, now],
+                )
+                .map_err(db)?;
+                tx.execute("DELETE FROM tokens WHERE subject=?1", params![subject])
+                    .map_err(db)?;
+                tracing::warn!("refresh token replay detected; connection invalidated");
+            }
+            tx.commit().map_err(db)?;
+            return Err(OAuthError::InvalidGrant("refresh token invalid or expired"));
+        };
+        let rotations: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM spent_refresh WHERE subject=?1",
+                params![subject],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        if rotations >= MAX_REFRESH_ROTATIONS {
+            return Err(OAuthError::InvalidGrant(
+                "refresh rotation limit reached; reconnect",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO spent_refresh(digest,subject,expires) VALUES (?1,?2,?3)",
+            params![digest(&req.refresh_token), subject, expires],
+        )
+        .map_err(db)?;
         tx.execute(
             "UPDATE connections SET used = 1 WHERE subject = ?1",
             params![subject],
@@ -456,9 +525,9 @@ impl Provider {
 
     /// Revoke the connection a token belongs to; returns its subject if one was revoked.
     pub fn revoke(&self, client_id: &str, token: &str) -> Result<Option<String>, OAuthError> {
-        let g = self.lock()?;
-        let subject: Option<String> = g
-            .db
+        let mut g = self.lock()?;
+        let tx = g.db.transaction().map_err(db)?;
+        let subject: Option<String> = tx
             .query_row(
                 "SELECT c.subject FROM tokens t JOIN connections c ON c.subject = t.subject WHERE t.digest = ?1 AND c.client_id = ?2",
                 params![digest(token), client_id],
@@ -467,11 +536,14 @@ impl Provider {
             .optional()
             .map_err(db)?;
         if let Some(s) = &subject {
-            g.db.execute("DELETE FROM tokens WHERE subject = ?1", params![s])
+            tx.execute("DELETE FROM tokens WHERE subject = ?1", params![s])
                 .map_err(db)?;
-            g.db.execute("DELETE FROM connections WHERE subject = ?1", params![s])
+            tx.execute("DELETE FROM spent_refresh WHERE subject = ?1", params![s])
+                .map_err(db)?;
+            tx.execute("DELETE FROM connections WHERE subject = ?1", params![s])
                 .map_err(db)?;
         }
+        tx.commit().map_err(db)?;
         Ok(subject)
     }
 
@@ -590,6 +662,11 @@ fn purge(g: &mut Inner, cfg: &Config, now: i64) -> Result<(), OAuthError> {
     tx.execute("DELETE FROM tokens WHERE expires <= ?1", params![now])
         .map_err(db)?;
     tx.execute(
+        "DELETE FROM spent_refresh WHERE expires <= ?1",
+        params![now],
+    )
+    .map_err(db)?;
+    tx.execute(
         "DELETE FROM clients WHERE connected_at IS NULL AND created + ?2 <= ?1",
         params![now, l.unconnected_client_ttl],
     )
@@ -617,6 +694,8 @@ fn reap_inner(g: &mut Inner, cfg: &Config, now: i64) -> Result<Vec<String>, OAut
     };
     for s in &ended {
         tx.execute("DELETE FROM tokens WHERE subject = ?1", params![s])
+            .map_err(db)?;
+        tx.execute("DELETE FROM spent_refresh WHERE subject = ?1", params![s])
             .map_err(db)?;
         tx.execute("DELETE FROM connections WHERE subject = ?1", params![s])
             .map_err(db)?;
