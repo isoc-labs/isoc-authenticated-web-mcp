@@ -746,6 +746,14 @@ async fn token(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> 
         Ok(p) => p,
         Err(m) => return oauth_error(&OAuthError::InvalidRequest(m)),
     };
+    if headers.contains_key(header::AUTHORIZATION)
+        || ["client_secret", "client_assertion", "client_assertion_type"]
+            .iter()
+            .any(|key| p.contains_key(*key))
+    {
+        return oauth_error(&OAuthError::InvalidClient);
+    }
+
     let missing = OAuthError::InvalidRequest("missing parameter");
     let result = match p.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
@@ -801,6 +809,14 @@ async fn revoke(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) ->
         Ok(p) => p,
         Err(m) => return oauth_error(&OAuthError::InvalidRequest(m)),
     };
+    if headers.contains_key(header::AUTHORIZATION)
+        || ["client_secret", "client_assertion", "client_assertion_type"]
+            .iter()
+            .any(|key| p.contains_key(*key))
+    {
+        return oauth_error(&OAuthError::InvalidClient);
+    }
+
     let (Ok(client_id), Ok(token)) = (required(&p, "client_id"), required(&p, "token")) else {
         return oauth_error(&OAuthError::InvalidRequest("missing parameter"));
     };
@@ -904,7 +920,7 @@ mod cimd_http_tests {
         let clock = Arc::new(crate::SystemClock);
         let provider = Arc::new(Provider::open(None, cfg.clone(), clock.clone()).unwrap());
         let registry = CimdRegistry::default();
-        let doc = json!({"client_id":ID,"redirect_uris":["http://127.0.0.1:8765/oauth/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
+        let doc = json!({"client_id":ID,"redirect_uris":["http://127.0.0.1:8765/oauth/callback"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
         registry
             .seed_fixture(&cfg, ID, &serde_json::to_vec(&doc).unwrap())
             .unwrap();
@@ -971,6 +987,33 @@ mod cimd_http_tests {
         let params: HashMap<String, String> = serde_urlencoded::from_str(query).unwrap();
         assert_eq!(params.get("iss").map(String::as_str), Some(ISS));
         let code = params.get("code").unwrap();
+        // Unsupported client authentication must not consume a valid PKCE grant.
+        let unsupported = post(
+            &router,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", ID),
+                ("code", code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+                ("resource", RES),
+                (
+                    "client_assertion_type",
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                ),
+                ("client_assertion", "invalid-fixture"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body(unsupported).await)
+                .unwrap()
+                .get("error")
+                .and_then(Value::as_str),
+            Some("invalid_client")
+        );
         let exchange = post(
             &router,
             "/token",

@@ -83,6 +83,22 @@ fn optional_contains(doc: &Value, key: &str, required: &str) -> bool {
     })
 }
 
+// CIMD transition (MCP SEP-3149): the plural field declares capabilities;
+// the legacy singular field is a preference when both are present. This
+// server supports only public-client "none", never private_key_jwt.
+fn supports_public_auth(doc: &Value) -> bool {
+    let preference = doc.get("token_endpoint_auth_method");
+    match doc.get("token_endpoint_auth_methods_supported") {
+        None => preference.is_none_or(|v| v.as_str() == Some("none")),
+        Some(methods) => methods.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|v| matches!(v.as_str(), Some("none" | "private_key_jwt")))
+                && a.iter().any(|v| v.as_str() == Some("none"))
+                && preference.is_none_or(|v| v.is_string() && a.contains(v))
+        }),
+    }
+}
+
 fn parse_document(
     cfg: &Config,
     id: &str,
@@ -97,18 +113,7 @@ fn parse_document(
         || doc.get("client_secret").is_some()
         || doc.get("client_secret_expires_at").is_some()
         || doc.get("software_statement").is_some()
-        || doc
-            .get("token_endpoint_auth_method")
-            .is_some_and(|v| v.as_str() != Some("none"))
-        || !optional_contains(&doc, "token_endpoint_auth_methods_supported", "none")
-        || doc
-            .get("token_endpoint_auth_methods_supported")
-            .is_some_and(|v| {
-                v.as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|m| !matches!(m.as_str(), Some("none" | "private_key_jwt")))
-                })
-            })
+        || !supports_public_auth(&doc)
         || !optional_contains(&doc, "grant_types", "authorization_code")
         || !optional_contains(&doc, "response_types", "code")
     {
@@ -389,6 +394,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn transition_selects_none_only_when_explicitly_supported() {
+        for (preference, methods, accepted) in [
+            (
+                json!("private_key_jwt"),
+                json!(["none", "private_key_jwt"]),
+                true,
+            ),
+            (json!("none"), json!(["private_key_jwt", "none"]), true),
+            (json!("private_key_jwt"), json!(["private_key_jwt"]), false),
+            (json!("none"), json!(["private_key_jwt"]), false),
+            (json!("private_key_jwt"), json!(["none"]), false),
+            (json!("none"), json!([]), false),
+            (json!("none"), json!("none"), false),
+            (json!(null), json!(["none"]), false),
+            (
+                json!("client_secret_basic"),
+                json!(["none", "client_secret_basic"]),
+                false,
+            ),
+        ] {
+            let doc = json!({
+                "client_id": ID, "redirect_uris": ["https://client.example.org/callback"],
+                "token_endpoint_auth_method": preference,
+                "token_endpoint_auth_methods_supported": methods,
+                "jwks_uri": "https://client.example.org/jwks.json",
+                "token_endpoint_auth_signing_alg": "RS256"
+            });
+            assert_eq!(parse(doc).is_ok(), accepted);
+        }
+        assert!(parse(json!({"client_id": ID, "redirect_uris": ["https://client.example.org/callback"], "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"]})).is_ok());
     }
     #[test]
     fn cache_is_bounded_and_respects_no_store() {
