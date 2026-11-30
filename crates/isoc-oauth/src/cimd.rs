@@ -346,7 +346,7 @@ mod tests {
         ] {
             assert!(document_origin(id).is_err(), "{id}");
         }
-        let c = parse(json!({"client_id": ID,"redirect_uris":["http://127.0.0.1:8765/callback","https://client.example.org/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]})).unwrap();
+        let c = parse(json!({"client_id": ID,"redirect_uris":["http://127.0.0.1/callback","https://client.example.org/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]})).unwrap();
         assert!(c.matches(ID, "http://127.0.0.1:52341/callback"));
         assert!(c.matches(ID, "https://client.example.org/callback"));
         assert!(!c.matches(ID, "https://client.example.org/callback/other"));

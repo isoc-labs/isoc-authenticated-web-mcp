@@ -66,16 +66,26 @@ pub(crate) fn pkce_matches(verifier: &str, challenge: &str) -> bool {
 /// Strict native loopback callback. Only the port may vary after registration.
 /// Keep the raw host and path for exact matching; no userinfo, query, fragment,
 /// escapes or ambiguous URL normalization in this initial native profile.
-fn loopback_parts(uri: &str) -> Option<(&str, &str, &str)> {
+fn loopback_parts(uri: &str) -> Option<(&str, Option<&str>, &str)> {
     let rest = uri.strip_prefix("http://")?;
     let (authority, path) = rest.split_once('/')?;
-    let (host, port) = authority.rsplit_once(':')?;
-    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-        || port.is_empty()
-        || !port.bytes().all(|b| b.is_ascii_digit())
-        || port.starts_with('0')
-        || port.parse::<u16>().ok()? == 0
-        || !path.bytes().all(|b| unreserved(b) || b == b'/')
+    let (host, suffix) = ["localhost", "127.0.0.1", "[::1]"]
+        .into_iter()
+        .find_map(|host| authority.strip_prefix(host).map(|suffix| (host, suffix)))?;
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let port = suffix.strip_prefix(':')?;
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.starts_with('0')
+            || port.parse::<u16>().ok()? == 0
+        {
+            return None;
+        }
+        Some(port)
+    };
+    if !path.bytes().all(|b| unreserved(b) || b == b'/')
         || path.split('/').any(|segment| matches!(segment, "." | ".."))
     {
         return None;
@@ -99,7 +109,10 @@ pub(crate) fn registered_callback_matches(registered: &str, requested: &str) -> 
 
 pub(crate) fn callback_origin(uri: &str) -> String {
     if let Some((host, port, _)) = loopback_parts(uri) {
-        return format!("http://{host}:{port}");
+        return match port {
+            Some(port) => format!("http://{host}:{port}"),
+            None => format!("http://{host}"),
+        };
     }
     format!("https://{}", callback_host(uri))
 }
@@ -125,7 +138,10 @@ pub(crate) fn valid_extra_callback(uri: &str) -> bool {
 /// Host part of an already validated HTTPS callback.
 pub(crate) fn callback_host(uri: &str) -> String {
     if let Some((host, port, _)) = loopback_parts(uri) {
-        return format!("{host}:{port}");
+        return match port {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
     }
     uri.strip_prefix("https://")
         .and_then(|r| r.split('/').next())

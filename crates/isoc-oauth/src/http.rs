@@ -619,10 +619,17 @@ async fn connect_page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri)
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     // Browsers apply form-action to the redirect that follows the submit, so the callback host is named explicitly.
-    let csp = format!(
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
-        view.callback_origin
-    );
+    // CSP host-source syntax cannot represent an IPv6 literal in Chromium.
+    // For IPv6 the form completes on this origin, then a no-store page navigates
+    // to the already validated callback; do not broaden form-action to http: or *.
+    let csp = if view.callback_origin.starts_with("http://[::1]") {
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'".to_owned()
+    } else {
+        format!(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
+            view.callback_origin
+        )
+    };
     if let Ok(v) = HeaderValue::from_str(&csp) {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
@@ -634,6 +641,34 @@ async fn connect_page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri)
             h.append(header::SET_COOKIE, v);
         }
     }
+    no_store(&mut r);
+    r
+}
+
+// This is only called with the provider's validated, one-use IPv6 callback.
+// The POST itself finishes same-origin; HTML refresh starts a new navigation,
+// with a user-clickable fallback. No scripts, third-party content or referrer.
+fn ipv6_completion(url: &str) -> Response {
+    let target = html_escape(url);
+    let mut r = (StatusCode::OK, format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url={target}"><title>Return to AI client</title></head><body><p>Returning to your AI client. <a href="{target}" rel="noreferrer">Continue</a> if the browser does not return automatically.</p></body></html>"#
+    )).into_response();
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
     no_store(&mut r);
     r
 }
@@ -678,6 +713,7 @@ async fn connect_decide(State(app): State<Arc<App>>, headers: HeaderMap, body: B
         );
     };
     match blocking(&app, move |p| p.decide(&request, &browser, approve)).await {
+        Ok(redirect) if redirect.url.starts_with("http://[::1]") => ipv6_completion(&redirect.url),
         Ok(redirect) => found(&redirect.url),
         Err(OAuthError::AccessDenied(_)) => text(
             StatusCode::FORBIDDEN,

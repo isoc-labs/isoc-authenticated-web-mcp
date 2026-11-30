@@ -139,6 +139,10 @@ fn registration_accepts_known_web_and_native_callbacks() {
         "http://localhost:3000/cb",
         "http://127.0.0.1:1234/oauth/callback",
         "http://[::1]:65535/",
+        "http://localhost/cb",
+        "http://127.0.0.1/cb",
+        "http://[::1]/cb",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
     ] {
         assert!(h.p.register_client(&[ok.to_owned()]).is_ok(), "{ok}");
     }
@@ -154,8 +158,10 @@ fn registration_accepts_known_web_and_native_callbacks() {
         "http://localhost.evil.com:3000/cb",
         "http://localhost:3000@evil.com/cb",
         "http://127.0.0.1:0/cb",
+        "http://localhost:/cb",
+        "http://[::1]evil/cb",
+        "https://www.cursor.com/agents/mcp/oauth/callback/extra",
         "http://127.0.0.1:65536/cb",
-        "http://localhost/cb",
         "http://192.168.0.1:3000/cb",
         "http://0.0.0.0:3000/cb",
         "http://localhost:3000/cb#frag",
@@ -166,6 +172,13 @@ fn registration_accepts_known_web_and_native_callbacks() {
     ] {
         assert!(h.p.register_client(&[bad.to_owned()]).is_err(), "{bad}");
     }
+    assert!(
+        h.p.register_client(&[
+            "https://www.cursor.com/agents/mcp/oauth/callback".into(),
+            "http://localhost:8787/callback".into()
+        ])
+        .is_ok()
+    );
     assert!(h.p.register_client(&[]).is_err());
     assert!(h.p.register_client(&vec![CB.to_owned(); 5]).is_err());
 }
@@ -645,7 +658,7 @@ fn no_token_or_code_is_stored_in_plaintext() {
 #[test]
 fn native_redirect_port_flexibility_is_limited_to_authorize_and_exact_token_binding() {
     let h = H::new();
-    let registered = "http://localhost:8765/oauth/callback";
+    let registered = "http://localhost/oauth/callback";
     let actual = "http://localhost:52341/oauth/callback";
     let c = h.p.register_client(&[registered.into()]).unwrap();
     for bad in [

@@ -627,10 +627,13 @@ async fn native_registration_and_consent_use_exact_loopback_origin() {
         let page = send(&a, get(&loc)).await;
         assert_eq!(page.status, StatusCode::OK);
         assert!(page.body.contains(&format!("{host}:52341")));
-        assert!(
-            page.header("content-security-policy")
-                .contains(&format!("form-action 'self' http://{host}:52341;"))
-        );
+        let csp = page.header("content-security-policy");
+        if host == "[::1]" {
+            assert!(csp.contains("form-action 'self';"));
+            assert!(!csp.contains("http://"));
+        } else {
+            assert!(csp.contains(&format!("form-action 'self' http://{host}:52341;")));
+        }
         let cookie = page
             .header("set-cookie")
             .split(';')
@@ -650,8 +653,20 @@ async fn native_registration_and_consent_use_exact_loopback_origin() {
             ),
         )
         .await;
-        assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
-        assert!(r.header("location").starts_with(&format!("{actual}?")));
+        if host == "[::1]" {
+            assert_eq!(r.status, StatusCode::OK);
+            assert!(r.body.contains(&format!("content=\"0;url={actual}?")));
+            assert!(r.header("location").is_empty());
+            assert_eq!(r.header("referrer-policy"), "no-referrer");
+            assert_eq!(r.header("cache-control"), "no-store");
+            assert!(
+                r.header("content-security-policy")
+                    .contains("form-action 'none'")
+            );
+        } else {
+            assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
+            assert!(r.header("location").starts_with(&format!("{actual}?")));
+        }
     }
     let r = send(
         &a,
