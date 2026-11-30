@@ -155,6 +155,8 @@ pub struct AuthorizeRequest {
 pub struct ConsentView {
     /// Host of the callback that will receive the result.
     pub callback_host: String,
+    /// Exact validated callback origin for the consent form policy.
+    pub callback_origin: String,
     /// Secret to place in the browser-binding cookie; set on the first view only.
     pub new_browser_secret: Option<String>,
 }

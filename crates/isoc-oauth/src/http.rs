@@ -1,7 +1,7 @@
 //! HTTP endpoints of the authorization server.
 
 use crate::provider::SCOPE;
-use crate::util::redirect_url;
+use crate::util::{native_callback, redirect_url};
 use crate::{AuthorizeRequest, Clock, CodeExchange, OAuthError, Provider, RefreshExchange};
 use axum::Router;
 use axum::body::Bytes;
@@ -340,6 +340,13 @@ async fn register(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) 
     let Some(uris) = meta.get("redirect_uris").and_then(string_list) else {
         return metadata_error("invalid_redirect_uri");
     };
+    if let Some(kind) = meta.get("application_type") {
+        match kind.as_str() {
+            Some("native") => {}
+            Some("web") if !uris.iter().any(|u| native_callback(u)) => {}
+            _ => return metadata_error("invalid_client_metadata"),
+        }
+    }
     if meta
         .get("token_endpoint_auth_method")
         .is_some_and(|m| m.as_str() != Some("none"))
@@ -557,7 +564,7 @@ async fn connect_page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri)
     let host: String = view
         .callback_host
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
         .collect();
     let mut r = (StatusCode::OK, consent_html(&host, &request)).into_response();
     let h = r.headers_mut();
@@ -572,7 +579,8 @@ async fn connect_page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri)
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     // Browsers apply form-action to the redirect that follows the submit, so the callback host is named explicitly.
     let csp = format!(
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://{host}; frame-ancestors 'none'; base-uri 'none'"
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
+        view.callback_origin
     );
     if let Ok(v) = HeaderValue::from_str(&csp) {
         h.insert(header::CONTENT_SECURITY_POLICY, v);

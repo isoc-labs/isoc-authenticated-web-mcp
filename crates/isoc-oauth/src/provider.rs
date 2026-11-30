@@ -1,8 +1,9 @@
 //! SQLite-backed provider. All operations hold one lock, so each is atomic.
 
 use crate::util::{
-    builtin_callback, callback_host, ct_eq, digest, pkce_matches, random_id, random_token,
-    redirect_url, valid_challenge, valid_extra_callback,
+    builtin_callback, callback_host, callback_origin, ct_eq, digest, native_callback, pkce_matches,
+    random_id, random_token, redirect_url, registered_callback_matches, valid_challenge,
+    valid_extra_callback,
 };
 use crate::{
     AuthorizeRequest, Client, Clock, CodeExchange, Config, ConsentView, OAuthError, Redirect,
@@ -131,7 +132,9 @@ impl Provider {
     }
 
     fn callback_allowed(&self, uri: &str) -> bool {
-        builtin_callback(uri) || self.cfg.extra_callbacks.iter().any(|e| e == uri)
+        builtin_callback(uri)
+            || native_callback(uri)
+            || self.cfg.extra_callbacks.iter().any(|e| e == uri)
     }
 
     /// Whether `redirect_uri` is registered for the client. Errors may only be redirected there if so.
@@ -151,7 +154,10 @@ impl Provider {
             )
             .optional()
             .map_err(db)?;
-        Ok(uris.is_some_and(|u| u.split('\n').any(|x| x == redirect_uri)))
+        Ok(uris.is_some_and(|u| {
+            u.split('\n')
+                .any(|x| registered_callback_matches(x, redirect_uri))
+        }))
     }
 
     /// Dynamic client registration.
@@ -200,7 +206,10 @@ impl Provider {
             .optional()
             .map_err(db)?;
         let uris = uris.ok_or(OAuthError::InvalidClient)?;
-        if !uris.split('\n').any(|u| u == req.redirect_uri) {
+        if !uris
+            .split('\n')
+            .any(|u| registered_callback_matches(u, &req.redirect_uri))
+        {
             return Err(OAuthError::InvalidRequest(
                 "redirect_uri does not match registration",
             ));
@@ -267,17 +276,20 @@ impl Provider {
             "approval request not found or expired",
         ))?;
         let callback_host = callback_host(&p.redirect_uri);
+        let callback_origin = callback_origin(&p.redirect_uri);
         match (&p.binding, browser) {
             (None, None) => {
                 let secret = random_token()?;
                 p.binding = Some(digest(&secret));
                 Ok(ConsentView {
                     callback_host,
+                    callback_origin,
                     new_browser_secret: Some(secret),
                 })
             }
             (Some(bound), Some(secret)) if ct_eq(bound, &digest(secret)) => Ok(ConsentView {
                 callback_host,
+                callback_origin,
                 new_browser_secret: None,
             }),
             _ => Err(OAuthError::AccessDenied(

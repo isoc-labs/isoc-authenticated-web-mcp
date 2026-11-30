@@ -598,3 +598,77 @@ async fn revoking_a_connection_notifies_the_owner_of_website_sessions() {
     .await;
     assert_eq!(ended.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn native_registration_and_consent_use_exact_loopback_origin() {
+    let a = app();
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let registered = format!("http://{host}:8765/oauth/callback");
+        let actual = format!("http://{host}:52341/oauth/callback");
+        let meta = serde_json::json!({"redirect_uris":[registered], "application_type":"native", "token_endpoint_auth_method":"none"});
+        let r = send(&a, json("/register", &meta.to_string())).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        let client = v["client_id"].as_str().unwrap();
+        let q = serde_urlencoded::to_string([
+            ("response_type", "code"),
+            ("client_id", client),
+            ("redirect_uri", actual.as_str()),
+            ("code_challenge", challenge().as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", "st-1"),
+            ("resource", RES),
+        ])
+        .unwrap();
+        let r = send(&a, get(&format!("/authorize?{q}"))).await;
+        assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
+        let loc = r.header("location");
+        let id = qp(&loc, "request").unwrap();
+        let page = send(&a, get(&loc)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains(&format!("{host}:52341")));
+        assert!(
+            page.header("content-security-policy")
+                .contains(&format!("form-action 'self' http://{host}:52341;"))
+        );
+        let cookie = page
+            .header("set-cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let r = send(
+            &a,
+            form(
+                "/connect",
+                &format!("request={id}&decision=approve"),
+                &[
+                    ("cookie", &cookie),
+                    ("origin", "null"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
+        assert!(r.header("location").starts_with(&format!("{actual}?")));
+    }
+    let r = send(
+        &a,
+        json(
+            "/register",
+            r#"{"redirect_uris":["http://localhost:8765/callback"],"application_type":"web"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(
+        &a,
+        json(
+            "/register",
+            r#"{"redirect_uris":["http://localhost:8765/callback"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+}

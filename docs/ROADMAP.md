@@ -56,3 +56,13 @@ Historical next action (superseded): qualify the final Rust-only candidate, prep
 - Batch file responses: evaluate only in a bounded compatibility POC with both hosts, aggregate bytes and per-item errors; no increase in server limits or unauthenticated endpoints. Not a blocker for original authoring acceptance.
 - Suppress inline image preview: candidate opt-in compatibility POC for file-only workflows; actual binary materialization and MIME handling in both hosts are required before shipping. No promise of lower tokens solely from a changed MCP content block.
 - Host-local temporary filenames: client-owned behavior; use actual path, reported filename, and hash-verified copy/assembly. No server filesystem or token export workaround.
+
+## Universal MCP OAuth compatibility — 2026-11-30 (Issue #14)
+Owner-approved development scope; no production changes without separate approval.
+- [x] P1: Native loopback DCR, legacy web regressions, variable port only at authorization, exact token redirect binding, consent CSP and malicious URI tests. Focused OAuth tests 33/33 PASS, Clippy and formatting PASS; actual browser/CLI and full workspace CI remain pending (P4/P5).
+- [ ] P2: Shared client registry and configurable exact HTTPS trust policy; migrate existing SQLite registrations without losing sessions.
+- [ ] P3: Pre-registration and CIMD (MCP 2026-07-28), bounded SSRF-safe metadata retrieval and cache. Advertise support only after implementation and verification; retain legacy DCR.
+- [ ] P4: OAuth security review, resource binding, PKCE S256, token rotation/revocation, registration limits, consent and isolation; full regression and CI.
+- [ ] P5: Real-client matrix: ChatGPT, Claude, Claude Code, Codex, Cursor, VS Code, Gemini CLI and MCP Inspector. Record actual versions and end-to-end results; other clients are not certified by synthetic tests.
+- [ ] P6: EN/KR guides, exact-candidate acceptance, backup/rollback and separately approved deployment.
+Standards: RFC 8252, RFC 9700, RFC 7591 and MCP 2026-07-28. Preserve all existing authorization and data isolation controls. No arbitrary HTTP, wildcard callbacks or mandatory API key.

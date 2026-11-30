@@ -7,3 +7,6 @@ The Rust provider accepts the supported ChatGPT and Claude callbacks and reviewe
 Website authentication is independent of connection consent. The human enters site credentials only in the private handoff page. Never put a password, OTP, login grant or token in chat or logs. The operator controls the service and its encryption key; this is not zero-knowledge storage.
 
 ChatGPT and Claude real-client registration and authenticated search are confirmed for development candidate c43f11f. Further changes must receive applicable acceptance checks before release. No Google or Keycloak configuration is required.
+
+### Native loopback compatibility (development candidate)
+Dynamic registration accepts strict HTTP loopback callbacks for localhost, 127.0.0.1 and [::1], with an explicit nonzero port and simple absolute path. The authorization request can vary only the port; token exchange must match the actual authorization redirect exactly. Explicit web application_type cannot register loopback callbacks; omitted application_type is accepted for legacy CLI clients. External HTTP, userinfo, fragments, query strings, escaped or ambiguous paths remain rejected by this initial profile. Existing reviewed HTTPS callback policy is unchanged. Native consent uses the exact validated HTTP origin in form-action. Production and real-client qualification remain pending.

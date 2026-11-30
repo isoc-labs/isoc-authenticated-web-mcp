@@ -129,13 +129,16 @@ fn full_flow_issues_working_tokens_and_a_correct_redirect() {
 }
 
 #[test]
-fn registration_accepts_only_known_ai_client_callbacks() {
+fn registration_accepts_known_web_and_native_callbacks() {
     let h = H::new();
     for ok in [
         CB,
         "https://chatgpt.com/connector_platform_oauth_redirect",
         "https://claude.ai/api/mcp/auth_callback",
         "https://claude.com/api/mcp/auth_callback",
+        "http://localhost:3000/cb",
+        "http://127.0.0.1:1234/oauth/callback",
+        "http://[::1]:65535/",
     ] {
         assert!(h.p.register_client(&[ok.to_owned()]).is_ok(), "{ok}");
     }
@@ -148,7 +151,16 @@ fn registration_accepts_only_known_ai_client_callbacks() {
         "https://chatgpt.com/connector/oauth/x?y=1",
         "https://chatgpt.com/connector/oauth/x#f",
         "https://chatgpt.com@evil.com/connector/oauth/x",
-        "http://localhost:3000/cb",
+        "http://localhost.evil.com:3000/cb",
+        "http://localhost:3000@evil.com/cb",
+        "http://127.0.0.1:0/cb",
+        "http://127.0.0.1:65536/cb",
+        "http://localhost/cb",
+        "http://192.168.0.1:3000/cb",
+        "http://0.0.0.0:3000/cb",
+        "http://localhost:3000/cb#frag",
+        "http://localhost:3000/cb?code=evil",
+        "http://localhost:3000/a/../cb",
         "javascript:alert(1)",
         "",
     ] {
@@ -628,5 +640,44 @@ fn no_token_or_code_is_stored_in_plaintext() {
             !all.windows(secret.len()).any(|w| w == secret.as_bytes()),
             "secret found in state files"
         );
+    }
+}
+
+#[test]
+fn native_redirect_port_flexibility_is_limited_to_authorize_and_exact_token_binding() {
+    let h = H::new();
+    let registered = "http://localhost:8765/oauth/callback";
+    let actual = "http://localhost:52341/oauth/callback";
+    let c = h.p.register_client(&[registered.into()]).unwrap();
+    for bad in [
+        "http://127.0.0.1:52341/oauth/callback",
+        "http://localhost:52341/other",
+        "http://localhost.evil:52341/oauth/callback",
+        "http://localhost:0/oauth/callback",
+    ] {
+        assert!(!h.p.redirect_registered(&c.client_id, bad).unwrap());
+        let mut req = auth_req(&c);
+        req.redirect_uri = bad.into();
+        assert!(h.p.begin_authorize(&req).is_err());
+    }
+    assert!(h.p.redirect_registered(&c.client_id, actual).unwrap());
+    for token_redirect in [registered, actual] {
+        let mut req = auth_req(&c);
+        req.redirect_uri = actual.into();
+        let id = h.p.begin_authorize(&req).unwrap();
+        let view = h.p.consent(&id, None).unwrap();
+        assert_eq!(view.callback_origin, "http://localhost:52341");
+        let r =
+            h.p.decide(&id, &view.new_browser_secret.unwrap(), true)
+                .unwrap();
+        assert!(r.url.starts_with(&format!("{actual}?")));
+        let result = h.p.exchange_code(&CodeExchange {
+            client_id: c.client_id.clone(),
+            code: param(&r.url, "code").unwrap(),
+            redirect_uri: token_redirect.into(),
+            code_verifier: VERIFIER.into(),
+            resource: Some(RES.into()),
+        });
+        assert_eq!(result.is_ok(), token_redirect == actual);
     }
 }

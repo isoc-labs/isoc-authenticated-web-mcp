@@ -79,6 +79,47 @@ pub(crate) fn builtin_callback(uri: &str) -> bool {
     )
 }
 
+/// Strict native loopback callback. Only the port may vary after registration.
+/// Keep the raw host and path for exact matching; no userinfo, query, fragment,
+/// escapes or ambiguous URL normalization in this initial native profile.
+fn loopback_parts(uri: &str) -> Option<(&str, &str, &str)> {
+    let rest = uri.strip_prefix("http://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let (host, port) = authority.rsplit_once(':')?;
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.starts_with('0')
+        || port.parse::<u16>().ok()? == 0
+        || !path.bytes().all(|b| unreserved(b) || b == b'/')
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return None;
+    }
+    Some((host, port, path))
+}
+
+pub(crate) fn native_callback(uri: &str) -> bool {
+    loopback_parts(uri).is_some()
+}
+
+pub(crate) fn registered_callback_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    match (loopback_parts(registered), loopback_parts(requested)) {
+        (Some((a, _, p)), Some((b, _, q))) => a == b && p == q,
+        _ => false,
+    }
+}
+
+pub(crate) fn callback_origin(uri: &str) -> String {
+    if let Some((host, port, _)) = loopback_parts(uri) {
+        return format!("http://{host}:{port}");
+    }
+    format!("https://{}", callback_host(uri))
+}
+
 /// Operator-supplied extra callback: exact HTTPS URL, DNS host, no port, query, fragment or wildcard.
 pub(crate) fn valid_extra_callback(uri: &str) -> bool {
     let Some(rest) = uri.strip_prefix("https://") else {
@@ -99,6 +140,9 @@ pub(crate) fn valid_extra_callback(uri: &str) -> bool {
 
 /// Host part of an already validated HTTPS callback.
 pub(crate) fn callback_host(uri: &str) -> String {
+    if let Some((host, port, _)) = loopback_parts(uri) {
+        return format!("{host}:{port}");
+    }
     uri.strip_prefix("https://")
         .and_then(|r| r.split('/').next())
         .unwrap_or_default()
