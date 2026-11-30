@@ -681,3 +681,103 @@ fn native_redirect_port_flexibility_is_limited_to_authorize_and_exact_token_bind
         assert_eq!(result.is_ok(), token_redirect == actual);
     }
 }
+
+#[test]
+fn configurable_https_policy_does_not_break_existing_connections() {
+    let mut h = H::new();
+    let legacy = h.client();
+    let pair = connect(&h, &legacy);
+    let mut cfg = Config::new(ISS, RES);
+    cfg.callback_policy = CallbackPolicy {
+        exact_https: vec!["https://ide.example.org/oauth/callback".into()],
+        https_path_id_prefixes: vec!["https://cli.example.org/redirect/".into()],
+    };
+    h.reopen(cfg);
+    assert!(h.p.verify(&pair.access_token).is_ok());
+    assert!(h.p.begin_authorize(&auth_req(&legacy)).is_ok());
+    assert!(h.p.register_client(&[CB.into()]).is_err());
+    for uri in [
+        "https://ide.example.org/oauth/callback",
+        "https://cli.example.org/redirect/A_12",
+    ] {
+        assert!(h.p.register_client(&[uri.into()]).is_ok());
+    }
+    for uri in [
+        "https://ide.example.org/oauth/callback/extra",
+        "https://cli.example.org/redirect/a/b",
+        "https://cli.example.org/redirect/a?b=c",
+        "https://cli.example.org.evil.net/redirect/A_12",
+    ] {
+        assert!(h.p.register_client(&[uri.into()]).is_err());
+    }
+}
+
+#[test]
+fn static_public_client_survives_restart_and_pending_registration_expiry() {
+    let mut cfg = Config::new(ISS, RES);
+    cfg.static_clients = vec![StaticClient {
+        client_id: "s_example_ide".into(),
+        redirect_uris: vec!["http://localhost:8765/oauth/callback".into()],
+    }];
+    let mut h = H::with(cfg.clone());
+    h.advance(cfg.limits.unconnected_client_ttl + 1);
+    h.reopen(cfg.clone());
+    let c = Client {
+        client_id: "s_example_ide".into(),
+        redirect_uris: cfg.static_clients[0].redirect_uris.clone(),
+    };
+    let mut req = auth_req(&c);
+    req.redirect_uri = "http://localhost:12345/oauth/callback".into();
+    assert!(
+        h.p.redirect_registered(&c.client_id, &req.redirect_uri)
+            .unwrap()
+    );
+    let id = h.p.begin_authorize(&req).unwrap();
+    let view = h.p.consent(&id, None).unwrap();
+    let r =
+        h.p.decide(&id, &view.new_browser_secret.unwrap(), true)
+            .unwrap();
+    let pair =
+        h.p.exchange_code(&CodeExchange {
+            client_id: c.client_id.clone(),
+            code: param(&r.url, "code").unwrap(),
+            redirect_uri: req.redirect_uri.clone(),
+            code_verifier: VERIFIER.into(),
+            resource: Some(RES.into()),
+        })
+        .unwrap();
+    h.reopen(cfg);
+    assert!(h.p.verify(&pair.access_token).is_ok());
+    h.reopen(Config::new(ISS, RES));
+    assert!(
+        !h.p.redirect_registered(&c.client_id, &req.redirect_uri)
+            .unwrap()
+    );
+    assert!(h.p.begin_authorize(&req).is_err());
+    // Removing a registration prevents new grants, not implicit revocation of an existing connection.
+    assert!(h.p.verify(&pair.access_token).is_ok());
+}
+
+#[test]
+fn static_config_rejects_colliding_ids_and_unsafe_redirects() {
+    for (id, uri) in [
+        ("c_existing", "http://localhost:1234/cb"),
+        ("s_", "http://localhost:1234/cb"),
+        ("s_valid", "http://external.example.org:1234/cb"),
+        ("s_valid", "https://*.example.org/cb"),
+    ] {
+        let mut cfg = Config::new(ISS, RES);
+        cfg.static_clients = vec![StaticClient {
+            client_id: id.into(),
+            redirect_uris: vec![uri.into()],
+        }];
+        assert!(Provider::open(None, cfg, Arc::new(SystemClock)).is_err());
+    }
+    let mut cfg = Config::new(ISS, RES);
+    let entry = StaticClient {
+        client_id: "s_duplicate".into(),
+        redirect_uris: vec!["http://localhost:1234/cb".into()],
+    };
+    cfg.static_clients = vec![entry.clone(), entry];
+    assert!(Provider::open(None, cfg, Arc::new(SystemClock)).is_err());
+}

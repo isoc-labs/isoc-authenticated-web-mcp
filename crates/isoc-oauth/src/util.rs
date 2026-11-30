@@ -63,22 +63,6 @@ pub(crate) fn pkce_matches(verifier: &str, challenge: &str) -> bool {
         )
 }
 
-/// Callbacks of the supported AI clients. Exact matches only.
-pub(crate) fn builtin_callback(uri: &str) -> bool {
-    if let Some(id) = uri.strip_prefix("https://chatgpt.com/connector/oauth/") {
-        return (1..=200).contains(&id.len())
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    }
-    matches!(
-        uri,
-        "https://chatgpt.com/connector_platform_oauth_redirect"
-            | "https://claude.ai/api/mcp/auth_callback"
-            | "https://claude.com/api/mcp/auth_callback"
-    )
-}
-
 /// Strict native loopback callback. Only the port may vary after registration.
 /// Keep the raw host and path for exact matching; no userinfo, query, fragment,
 /// escapes or ambiguous URL normalization in this initial native profile.

@@ -94,6 +94,9 @@ impl Default for Limits {
     }
 }
 
+mod registry;
+pub use registry::{CallbackPolicy, StaticClient};
+
 /// Provider configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -101,7 +104,11 @@ pub struct Config {
     pub issuer: String,
     /// Protected resource (the MCP URL).
     pub resource: String,
-    /// Extra exact HTTPS callback URLs allowed besides the built-in AI-client callbacks.
+    /// Configurable compatibility policy for dynamic registration.
+    pub callback_policy: CallbackPolicy,
+    /// Operator-provisioned public clients.
+    pub static_clients: Vec<StaticClient>,
+    /// Extra exact HTTPS callback URLs (legacy config compatibility).
     pub extra_callbacks: Vec<String>,
     /// Limits.
     pub limits: Limits,
@@ -114,6 +121,8 @@ impl Config {
         Self {
             issuer: issuer.to_owned(),
             resource: resource.to_owned(),
+            callback_policy: CallbackPolicy::default(),
+            static_clients: Vec::new(),
             extra_callbacks: Vec::new(),
             limits: Limits::default(),
         }

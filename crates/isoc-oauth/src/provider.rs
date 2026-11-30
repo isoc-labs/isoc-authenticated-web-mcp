@@ -1,9 +1,9 @@
 //! SQLite-backed provider. All operations hold one lock, so each is atomic.
 
+use crate::registry::{matches_redirect, validate_config};
 use crate::util::{
-    builtin_callback, callback_host, callback_origin, ct_eq, digest, native_callback, pkce_matches,
-    random_id, random_token, redirect_url, registered_callback_matches, valid_challenge,
-    valid_extra_callback,
+    callback_host, callback_origin, ct_eq, digest, pkce_matches, random_id, random_token,
+    redirect_url, valid_challenge,
 };
 use crate::{
     AuthorizeRequest, Client, Clock, CodeExchange, Config, ConsentView, OAuthError, Redirect,
@@ -84,15 +84,7 @@ impl Provider {
         config: Config,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, OAuthError> {
-        if !config
-            .extra_callbacks
-            .iter()
-            .all(|u| valid_extra_callback(u))
-        {
-            return Err(OAuthError::InvalidRequest(
-                "extra callback must be an exact https URL",
-            ));
-        }
+        validate_config(&config)?;
         let conn = match path {
             Some(p) => {
                 std::fs::OpenOptions::new()
@@ -132,9 +124,36 @@ impl Provider {
     }
 
     fn callback_allowed(&self, uri: &str) -> bool {
-        builtin_callback(uri)
-            || native_callback(uri)
-            || self.cfg.extra_callbacks.iter().any(|e| e == uri)
+        self.cfg.callback_policy.allows(uri) || self.cfg.extra_callbacks.iter().any(|e| e == uri)
+    }
+
+    /// A single registry lookup shared by authorization and safe error redirection.
+    fn client_redirect_matches(
+        &self,
+        conn: &Connection,
+        client_id: &str,
+        redirect_uri: &str,
+    ) -> Result<Option<bool>, OAuthError> {
+        if let Some(client) = self
+            .cfg
+            .static_clients
+            .iter()
+            .find(|c| c.client_id == client_id)
+        {
+            return Ok(Some(matches_redirect(
+                client.redirect_uris.iter(),
+                redirect_uri,
+            )));
+        }
+        let uris: Option<String> = conn
+            .query_row(
+                "SELECT redirect_uris FROM clients WHERE client_id = ?1",
+                params![client_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        Ok(uris.map(|u| matches_redirect(u.split('\n'), redirect_uri)))
     }
 
     /// Whether `redirect_uri` is registered for the client. Errors may only be redirected there if so.
@@ -146,18 +165,9 @@ impl Provider {
         let now = self.clock.now();
         let mut g = self.lock()?;
         purge(&mut g, &self.cfg, now)?;
-        let uris: Option<String> =
-            g.db.query_row(
-                "SELECT redirect_uris FROM clients WHERE client_id = ?1",
-                params![client_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        Ok(uris.is_some_and(|u| {
-            u.split('\n')
-                .any(|x| registered_callback_matches(x, redirect_uri))
-        }))
+        Ok(self
+            .client_redirect_matches(&g.db, client_id, redirect_uri)?
+            .unwrap_or(false))
     }
 
     /// Dynamic client registration.
@@ -197,18 +207,9 @@ impl Provider {
         let now = self.clock.now();
         let mut g = self.lock()?;
         purge(&mut g, &self.cfg, now)?;
-        let uris: Option<String> =
-            g.db.query_row(
-                "SELECT redirect_uris FROM clients WHERE client_id = ?1",
-                params![req.client_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        let uris = uris.ok_or(OAuthError::InvalidClient)?;
-        if !uris
-            .split('\n')
-            .any(|u| registered_callback_matches(u, &req.redirect_uri))
+        if !self
+            .client_redirect_matches(&g.db, &req.client_id, &req.redirect_uri)?
+            .ok_or(OAuthError::InvalidClient)?
         {
             return Err(OAuthError::InvalidRequest(
                 "redirect_uri does not match registration",

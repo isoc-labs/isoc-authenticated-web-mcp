@@ -45,6 +45,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(extra) = std::env::var("ISOC_EXTRA_CALLBACKS") {
         config.extra_callbacks = serde_json::from_str(&extra)?;
     }
+    if let Ok(policy) = std::env::var("ISOC_CALLBACK_POLICY") {
+        config.callback_policy = serde_json::from_str(&policy)?;
+    }
+    if let Ok(clients) = std::env::var("ISOC_STATIC_CLIENTS") {
+        config.static_clients = serde_json::from_str(&clients)?;
+    }
     let provider = Arc::new(Provider::open(
         Some(&root.join("oauth.sqlite")),
         config,
