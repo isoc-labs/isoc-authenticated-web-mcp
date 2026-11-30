@@ -3,7 +3,7 @@
 Status: normative product scope, approved 2026-11-28. Supersedes earlier browser-worker and hybrid-engine plans.
 
 ## Purpose
-Connect AI clients (ChatGPT, Claude and compatible MCP clients) to authenticated documentation and knowledge-base websites so users can search and retrieve current source material using their existing website access rights. Stellar Cyber technical documentation is the first real acceptance target.
+Connect AI clients (ChatGPT, Claude, Claude Code, Codex and compatible MCP clients) to authenticated documentation and knowledge-base websites so users can search and retrieve current source material using their existing website access rights. Stellar Cyber technical documentation is the first real acceptance target.
 
 ## User journey
 1. Register one MCP URL: https://browser.isoc.ooo/mcp.
@@ -42,4 +42,4 @@ Human submits site authentication details only through the dedicated handoff pag
 - Functional tests, CI, and real-user acceptance distinguished; no release claim before applicable gates. Public deployment requires separate approval.
 
 ## Current status
-Rust HTTP-only development candidate c43f11f has passed the actual ChatGPT and Claude core workflow. Final acceptance, stabilization, legacy retirement and separately approved production transition remain pending.
+The Rust HTTP-only service is live in production. Scoped actual-client E2E for ChatGPT, Claude, Claude Code and Codex passed on runtime source 70dfaff, deployed with owner approval on 2026-11-30. Remaining whole-product acceptance requirements above are unchanged; this operational update is not a formal product release certification.

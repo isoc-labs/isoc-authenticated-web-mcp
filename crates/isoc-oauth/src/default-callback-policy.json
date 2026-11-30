@@ -1,0 +1,9 @@
+{
+  "exact_https": [
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://www.cursor.com/agents/mcp/oauth/callback"
+  ],
+  "https_path_id_prefixes": ["https://chatgpt.com/connector/oauth/"]
+}

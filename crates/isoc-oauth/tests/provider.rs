@@ -129,13 +129,20 @@ fn full_flow_issues_working_tokens_and_a_correct_redirect() {
 }
 
 #[test]
-fn registration_accepts_only_known_ai_client_callbacks() {
+fn registration_accepts_known_web_and_native_callbacks() {
     let h = H::new();
     for ok in [
         CB,
         "https://chatgpt.com/connector_platform_oauth_redirect",
         "https://claude.ai/api/mcp/auth_callback",
         "https://claude.com/api/mcp/auth_callback",
+        "http://localhost:3000/cb",
+        "http://127.0.0.1:1234/oauth/callback",
+        "http://[::1]:65535/",
+        "http://localhost/cb",
+        "http://127.0.0.1/cb",
+        "http://[::1]/cb",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
     ] {
         assert!(h.p.register_client(&[ok.to_owned()]).is_ok(), "{ok}");
     }
@@ -148,12 +155,30 @@ fn registration_accepts_only_known_ai_client_callbacks() {
         "https://chatgpt.com/connector/oauth/x?y=1",
         "https://chatgpt.com/connector/oauth/x#f",
         "https://chatgpt.com@evil.com/connector/oauth/x",
-        "http://localhost:3000/cb",
+        "http://localhost.evil.com:3000/cb",
+        "http://localhost:3000@evil.com/cb",
+        "http://127.0.0.1:0/cb",
+        "http://localhost:/cb",
+        "http://[::1]evil/cb",
+        "https://www.cursor.com/agents/mcp/oauth/callback/extra",
+        "http://127.0.0.1:65536/cb",
+        "http://192.168.0.1:3000/cb",
+        "http://0.0.0.0:3000/cb",
+        "http://localhost:3000/cb#frag",
+        "http://localhost:3000/cb?code=evil",
+        "http://localhost:3000/a/../cb",
         "javascript:alert(1)",
         "",
     ] {
         assert!(h.p.register_client(&[bad.to_owned()]).is_err(), "{bad}");
     }
+    assert!(
+        h.p.register_client(&[
+            "https://www.cursor.com/agents/mcp/oauth/callback".into(),
+            "http://localhost:8787/callback".into()
+        ])
+        .is_ok()
+    );
     assert!(h.p.register_client(&[]).is_err());
     assert!(h.p.register_client(&vec![CB.to_owned(); 5]).is_err());
 }
@@ -424,6 +449,7 @@ fn tokens_expire_and_refresh_rotates_without_extending_the_connection() {
         h.p.exchange_refresh(&RefreshExchange {
             client_id: client.into(),
             refresh_token: tok.into(),
+            resource: None,
         })
     };
     let other = h.client();
@@ -436,10 +462,6 @@ fn tokens_expire_and_refresh_rotates_without_extending_the_connection() {
         h.p.verify(&t2.access_token).unwrap(),
         subject,
         "same connection"
-    );
-    assert!(
-        rf(&t.refresh_token, &c.client_id).is_err(),
-        "old refresh token is dead"
     );
     assert!(h.p.verify(&t.access_token).is_err());
     // absolute lifetime: refreshing never pushes the connection past 30 days
@@ -472,7 +494,8 @@ fn restart_restores_connections() {
     assert!(
         h.p.exchange_refresh(&RefreshExchange {
             client_id: c.client_id,
-            refresh_token: t.refresh_token
+            refresh_token: t.refresh_token,
+            resource: None,
         })
         .is_ok()
     );
@@ -502,7 +525,8 @@ fn revocation_needs_no_client_secret_and_only_works_for_the_owning_client() {
     assert!(
         h.p.exchange_refresh(&RefreshExchange {
             client_id: c.client_id.clone(),
-            refresh_token: t.refresh_token
+            refresh_token: t.refresh_token,
+            resource: None,
         })
         .is_err()
     );
@@ -629,4 +653,209 @@ fn no_token_or_code_is_stored_in_plaintext() {
             "secret found in state files"
         );
     }
+}
+
+#[test]
+fn native_redirect_port_flexibility_is_limited_to_authorize_and_exact_token_binding() {
+    let h = H::new();
+    let registered = "http://localhost/oauth/callback";
+    let actual = "http://localhost:52341/oauth/callback";
+    let c = h.p.register_client(&[registered.into()]).unwrap();
+    for bad in [
+        "http://127.0.0.1:52341/oauth/callback",
+        "http://localhost:52341/other",
+        "http://localhost.evil:52341/oauth/callback",
+        "http://localhost:0/oauth/callback",
+    ] {
+        assert!(!h.p.redirect_registered(&c.client_id, bad).unwrap());
+        let mut req = auth_req(&c);
+        req.redirect_uri = bad.into();
+        assert!(h.p.begin_authorize(&req).is_err());
+    }
+    assert!(h.p.redirect_registered(&c.client_id, actual).unwrap());
+    for token_redirect in [registered, actual] {
+        let mut req = auth_req(&c);
+        req.redirect_uri = actual.into();
+        let id = h.p.begin_authorize(&req).unwrap();
+        let view = h.p.consent(&id, None).unwrap();
+        assert_eq!(view.callback_origin, "http://localhost:52341");
+        let r =
+            h.p.decide(&id, &view.new_browser_secret.unwrap(), true)
+                .unwrap();
+        assert!(r.url.starts_with(&format!("{actual}?")));
+        let result = h.p.exchange_code(&CodeExchange {
+            client_id: c.client_id.clone(),
+            code: param(&r.url, "code").unwrap(),
+            redirect_uri: token_redirect.into(),
+            code_verifier: VERIFIER.into(),
+            resource: Some(RES.into()),
+        });
+        assert_eq!(result.is_ok(), token_redirect == actual);
+    }
+}
+
+#[test]
+fn configurable_https_policy_does_not_break_existing_connections() {
+    let mut h = H::new();
+    let legacy = h.client();
+    let pair = connect(&h, &legacy);
+    let mut cfg = Config::new(ISS, RES);
+    cfg.callback_policy = CallbackPolicy {
+        exact_https: vec!["https://ide.example.org/oauth/callback".into()],
+        https_path_id_prefixes: vec!["https://cli.example.org/redirect/".into()],
+    };
+    h.reopen(cfg);
+    assert!(h.p.verify(&pair.access_token).is_ok());
+    assert!(h.p.begin_authorize(&auth_req(&legacy)).is_ok());
+    assert!(h.p.register_client(&[CB.into()]).is_err());
+    for uri in [
+        "https://ide.example.org/oauth/callback",
+        "https://cli.example.org/redirect/A_12",
+    ] {
+        assert!(h.p.register_client(&[uri.into()]).is_ok());
+    }
+    for uri in [
+        "https://ide.example.org/oauth/callback/extra",
+        "https://cli.example.org/redirect/a/b",
+        "https://cli.example.org/redirect/a?b=c",
+        "https://cli.example.org.evil.net/redirect/A_12",
+    ] {
+        assert!(h.p.register_client(&[uri.into()]).is_err());
+    }
+}
+
+#[test]
+fn static_public_client_survives_restart_and_pending_registration_expiry() {
+    let mut cfg = Config::new(ISS, RES);
+    cfg.static_clients = vec![StaticClient {
+        client_id: "s_example_ide".into(),
+        redirect_uris: vec!["http://localhost:8765/oauth/callback".into()],
+    }];
+    let mut h = H::with(cfg.clone());
+    h.advance(cfg.limits.unconnected_client_ttl + 1);
+    h.reopen(cfg.clone());
+    let c = Client {
+        client_id: "s_example_ide".into(),
+        redirect_uris: cfg.static_clients[0].redirect_uris.clone(),
+    };
+    let mut req = auth_req(&c);
+    req.redirect_uri = "http://localhost:12345/oauth/callback".into();
+    assert!(
+        h.p.redirect_registered(&c.client_id, &req.redirect_uri)
+            .unwrap()
+    );
+    let id = h.p.begin_authorize(&req).unwrap();
+    let view = h.p.consent(&id, None).unwrap();
+    let r =
+        h.p.decide(&id, &view.new_browser_secret.unwrap(), true)
+            .unwrap();
+    let pair =
+        h.p.exchange_code(&CodeExchange {
+            client_id: c.client_id.clone(),
+            code: param(&r.url, "code").unwrap(),
+            redirect_uri: req.redirect_uri.clone(),
+            code_verifier: VERIFIER.into(),
+            resource: Some(RES.into()),
+        })
+        .unwrap();
+    h.reopen(cfg);
+    assert!(h.p.verify(&pair.access_token).is_ok());
+    h.reopen(Config::new(ISS, RES));
+    assert!(
+        !h.p.redirect_registered(&c.client_id, &req.redirect_uri)
+            .unwrap()
+    );
+    assert!(h.p.begin_authorize(&req).is_err());
+    // Removing a registration prevents new grants, not implicit revocation of an existing connection.
+    assert!(h.p.verify(&pair.access_token).is_ok());
+}
+
+#[test]
+fn static_config_rejects_colliding_ids_and_unsafe_redirects() {
+    for (id, uri) in [
+        ("c_existing", "http://localhost:1234/cb"),
+        ("s_", "http://localhost:1234/cb"),
+        ("s_valid", "http://external.example.org:1234/cb"),
+        ("s_valid", "https://*.example.org/cb"),
+    ] {
+        let mut cfg = Config::new(ISS, RES);
+        cfg.static_clients = vec![StaticClient {
+            client_id: id.into(),
+            redirect_uris: vec![uri.into()],
+        }];
+        assert!(Provider::open(None, cfg, Arc::new(SystemClock)).is_err());
+    }
+    let mut cfg = Config::new(ISS, RES);
+    let entry = StaticClient {
+        client_id: "s_duplicate".into(),
+        redirect_uris: vec!["http://localhost:1234/cb".into()],
+    };
+    cfg.static_clients = vec![entry.clone(), entry];
+    assert!(Provider::open(None, cfg, Arc::new(SystemClock)).is_err());
+}
+
+#[test]
+fn refresh_replay_revokes_only_the_owning_family_after_restart() {
+    let mut h = H::new();
+    let c = h.client();
+    let other = h.client();
+    let t = connect(&h, &c);
+    let unrelated = connect(&h, &c);
+    let subject = h.p.verify(&t.access_token).unwrap();
+    let req = RefreshExchange {
+        client_id: c.client_id.clone(),
+        refresh_token: t.refresh_token.clone(),
+        resource: Some(RES.into()),
+    };
+    let mut wrong_resource = req.clone();
+    wrong_resource.resource = Some("https://foreign.example.org/mcp".into());
+    assert!(matches!(
+        h.p.exchange_refresh(&wrong_resource),
+        Err(OAuthError::InvalidTarget)
+    ));
+    let rotated = h.p.exchange_refresh(&req).unwrap();
+    h.reopen(Config::new(ISS, RES));
+    let mut wrong_client = req.clone();
+    wrong_client.client_id = other.client_id;
+    assert!(h.p.exchange_refresh(&wrong_client).is_err());
+    assert!(h.p.verify(&rotated.access_token).is_ok());
+    assert!(h.p.exchange_refresh(&req).is_err());
+    assert!(h.p.verify(&rotated.access_token).is_err());
+    assert!(!h.p.subject_active(&subject).unwrap());
+    assert!(h.p.verify(&unrelated.access_token).is_ok());
+    assert!(h.p.reap().unwrap().contains(&subject));
+    assert!(
+        h.p.exchange_refresh(&RefreshExchange {
+            client_id: c.client_id,
+            refresh_token: rotated.refresh_token,
+            resource: None
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn legacy_store_adopts_resource_without_losing_tokens_and_rejects_rebinding() {
+    let mut h = H::new();
+    let c = h.client();
+    let t = connect(&h, &c);
+    let subject = h.p.verify(&t.access_token).unwrap();
+    // Synthetic legacy database: the old schema did not have these additive tables.
+    let path = h.dir.path().join("oauth.sqlite");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch("DROP TABLE provider_identity; DROP TABLE spent_refresh;")
+        .unwrap();
+    drop(legacy);
+    h.reopen(Config::new(ISS, RES));
+    assert_eq!(h.p.verify(&t.access_token).unwrap(), subject);
+    assert!(matches!(
+        Provider::open(
+            Some(&path),
+            Config::new(ISS, "https://foreign.example.org/mcp"),
+            h.clock.clone()
+        ),
+        Err(OAuthError::InvalidTarget)
+    ));
+    assert!(h.p.verify(&t.access_token).is_ok());
 }

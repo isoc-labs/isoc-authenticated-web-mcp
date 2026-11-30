@@ -94,6 +94,9 @@ impl Default for Limits {
     }
 }
 
+mod registry;
+pub use registry::{CallbackPolicy, StaticClient};
+
 /// Provider configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -101,7 +104,11 @@ pub struct Config {
     pub issuer: String,
     /// Protected resource (the MCP URL).
     pub resource: String,
-    /// Extra exact HTTPS callback URLs allowed besides the built-in AI-client callbacks.
+    /// Configurable compatibility policy for dynamic registration.
+    pub callback_policy: CallbackPolicy,
+    /// Operator-provisioned public clients.
+    pub static_clients: Vec<StaticClient>,
+    /// Extra exact HTTPS callback URLs (legacy config compatibility).
     pub extra_callbacks: Vec<String>,
     /// Limits.
     pub limits: Limits,
@@ -114,6 +121,8 @@ impl Config {
         Self {
             issuer: issuer.to_owned(),
             resource: resource.to_owned(),
+            callback_policy: CallbackPolicy::default(),
+            static_clients: Vec::new(),
             extra_callbacks: Vec::new(),
             limits: Limits::default(),
         }
@@ -155,6 +164,10 @@ pub struct AuthorizeRequest {
 pub struct ConsentView {
     /// Host of the callback that will receive the result.
     pub callback_host: String,
+    /// Exact validated callback origin for the consent form policy.
+    pub callback_origin: String,
+    /// Metadata document host, only for CIMD clients (not proof of process identity).
+    pub metadata_host: Option<String>,
     /// Secret to place in the browser-binding cookie; set on the first view only.
     pub new_browser_secret: Option<String>,
 }
@@ -188,6 +201,8 @@ pub struct RefreshExchange {
     pub client_id: String,
     /// `refresh_token`.
     pub refresh_token: String,
+    /// Optional RFC 8707 resource; omission uses the sole configured resource.
+    pub resource: Option<String>,
 }
 
 /// Issued tokens.
@@ -203,6 +218,7 @@ pub struct TokenPair {
     pub scope: String,
 }
 
+mod cimd;
 mod http;
 mod provider;
 mod util;

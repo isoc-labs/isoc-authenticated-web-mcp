@@ -63,20 +63,58 @@ pub(crate) fn pkce_matches(verifier: &str, challenge: &str) -> bool {
         )
 }
 
-/// Callbacks of the supported AI clients. Exact matches only.
-pub(crate) fn builtin_callback(uri: &str) -> bool {
-    if let Some(id) = uri.strip_prefix("https://chatgpt.com/connector/oauth/") {
-        return (1..=200).contains(&id.len())
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+/// Strict native loopback callback. Only the port may vary after registration.
+/// Keep the raw host and path for exact matching; no userinfo, query, fragment,
+/// escapes or ambiguous URL normalization in this initial native profile.
+fn loopback_parts(uri: &str) -> Option<(&str, Option<&str>, &str)> {
+    let rest = uri.strip_prefix("http://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let (host, suffix) = ["localhost", "127.0.0.1", "[::1]"]
+        .into_iter()
+        .find_map(|host| authority.strip_prefix(host).map(|suffix| (host, suffix)))?;
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let port = suffix.strip_prefix(':')?;
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.starts_with('0')
+            || port.parse::<u16>().ok()? == 0
+        {
+            return None;
+        }
+        Some(port)
+    };
+    if !path.bytes().all(|b| unreserved(b) || b == b'/')
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return None;
     }
-    matches!(
-        uri,
-        "https://chatgpt.com/connector_platform_oauth_redirect"
-            | "https://claude.ai/api/mcp/auth_callback"
-            | "https://claude.com/api/mcp/auth_callback"
-    )
+    Some((host, port, path))
+}
+
+pub(crate) fn native_callback(uri: &str) -> bool {
+    loopback_parts(uri).is_some()
+}
+
+pub(crate) fn registered_callback_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    match (loopback_parts(registered), loopback_parts(requested)) {
+        (Some((a, _, p)), Some((b, _, q))) => a == b && p == q,
+        _ => false,
+    }
+}
+
+pub(crate) fn callback_origin(uri: &str) -> String {
+    if let Some((host, port, _)) = loopback_parts(uri) {
+        return match port {
+            Some(port) => format!("http://{host}:{port}"),
+            None => format!("http://{host}"),
+        };
+    }
+    format!("https://{}", callback_host(uri))
 }
 
 /// Operator-supplied extra callback: exact HTTPS URL, DNS host, no port, query, fragment or wildcard.
@@ -99,6 +137,12 @@ pub(crate) fn valid_extra_callback(uri: &str) -> bool {
 
 /// Host part of an already validated HTTPS callback.
 pub(crate) fn callback_host(uri: &str) -> String {
+    if let Some((host, port, _)) = loopback_parts(uri) {
+        return match port {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+    }
     uri.strip_prefix("https://")
         .and_then(|r| r.split('/').next())
         .unwrap_or_default()

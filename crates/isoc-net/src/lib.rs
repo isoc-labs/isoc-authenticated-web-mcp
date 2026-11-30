@@ -36,6 +36,17 @@ fn valid_dns_host(host: &str) -> bool {
     if host.len() > 253 || !host.contains('.') || host.parse::<IpAddr>().is_ok() {
         return false;
     }
+    // WHATWG URL parsers recognize short, octal and hexadecimal IPv4 spellings.
+    // Reject a numeric final label before a client can normalize it into an IP
+    // literal and bypass the hostname resolver.
+    if host.rsplit('.').next().is_some_and(|last| {
+        last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+        return false;
+    }
     host.split('.').all(|label| {
         let b = label.as_bytes();
         let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
@@ -122,7 +133,7 @@ fn v4_public(a: Ipv4Addr) -> bool {
         || (a0 == 169 && a1 == 254)
         || (a0 == 172 && (16..=31).contains(&a1))
         || (a0 == 192 && a1 == 0 && (a2 == 0 || a2 == 2))
-        || (a0 == 192 && a1 == 88 && a2 == 99)
+        || (a0 == 192 && matches!((a1, a2), (31, 196) | (52, 193) | (88, 99) | (175, 48)))
         || (a0 == 192 && a1 == 168)
         || (a0 == 198 && (a1 == 18 || a1 == 19))
         || (a0 == 198 && a1 == 51 && a2 == 100)
@@ -139,9 +150,11 @@ fn v6_public(a: Ipv6Addr) -> bool {
     if s0 & 0xe000 != 0x2000 {
         return false;
     }
-    let special_2001 = s0 == 0x2001 && matches!(s1, 0x0000 | 0x0002 | 0x0db8 | 0x0010..=0x002f);
+    // IANA special-purpose registries (including globally routed anycast ranges).
+    let special_2001 = s0 == 0x2001 && (s1 <= 0x01ff || s1 == 0x0db8);
+    let as112 = s0 == 0x2620 && s1 == 0x004f && s.get(2) == Some(&0x8000);
     let documentation_3fff = s0 == 0x3fff && s1 & 0xf000 == 0;
-    !(special_2001 || s0 == 0x2002 || documentation_3fff)
+    !(special_2001 || as112 || s0 == 0x2002 || documentation_3fff)
 }
 
 /// Accept only globally routable unicast addresses.
