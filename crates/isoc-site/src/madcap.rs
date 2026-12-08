@@ -298,9 +298,20 @@ impl Search {
         ids: &[u64],
         text: &str,
     ) -> Result<Vec<(usize, u64, Link)>, SiteError> {
+        let base = site.search_asset(&format!("SearchTopic_Chunk{chunk}.js"))?;
+        self.topics_at(site, base.as_str(), ids, text)
+    }
+    /// Decode topics using the actual discovered index asset URL.
+    pub fn topics_at(
+        &mut self,
+        site: &Site,
+        base: &str,
+        ids: &[u64],
+        text: &str,
+    ) -> Result<Vec<(usize, u64, Link)>, SiteError> {
         self.budget(text)?;
         let map = parse_amd(text)?;
-        let base = site.search_asset(&format!("SearchTopic_Chunk{chunk}.js"))?;
+        let base = site.document(base)?;
         let mut out = Vec::new();
         for id in ids {
             let row = map.get(&id.to_string()).ok_or(SiteError::Content)?;

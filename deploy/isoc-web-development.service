@@ -19,7 +19,6 @@ RestartSec=3s
 Environment=ISOC_BASE_URL=https://browser.isoc.ooo
 Environment=ISOC_BIND=127.0.0.1:18544
 Environment=ISOC_STATE_DIR=/home/aella/isoc-web-rust-staging-20261128/state
-Environment=ISOC_SITES_FILE=/home/aella/isoc-web-rust-staging-20261128/sites.json
 ExecStart=/home/aella/isoc-web-rust-staging-20261128/isoc-server
 
 [Install]

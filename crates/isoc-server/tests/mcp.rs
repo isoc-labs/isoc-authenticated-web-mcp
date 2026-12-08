@@ -751,6 +751,223 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
 }
 
 #[tokio::test]
+async fn configuration_free_two_origins_login_restore_and_isolation() {
+    use std::collections::BTreeMap;
+    let clock = Arc::new(SystemClock);
+    let provider = Arc::new(Provider::open(None, Config::new(BASE, RES), clock.clone()).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = Arc::new(ProfileStore::open(dir.path(), StoreKey::from_bytes([7; 32])).unwrap());
+    let tls = Arc::new(isoc_site::Fixture::start().await);
+    let build = || {
+        Service::new(
+            provider.clone(),
+            profiles.clone(),
+            clock.clone(),
+            BASE.into(),
+            vec![],
+        )
+        .unwrap()
+        .with_test_fixture(tls.clone())
+    };
+    let core = build();
+    let a = provider.verify(&token(&provider)).unwrap();
+    let b = provider.verify(&token(&provider)).unwrap();
+    let other = "https://kb.example.com";
+    let start = |website: &str| {
+        let grant = core.authenticate(&a, website).unwrap();
+        grant
+            .get("login_url")
+            .and_then(Value::as_str)
+            .unwrap()
+            .split_once('#')
+            .unwrap()
+            .1
+            .to_owned()
+    };
+    assert_eq!(
+        core.auth_status(&a, SITE).await.unwrap().get("status"),
+        Some(&json!("login_required"))
+    );
+    let (access, form) = core
+        .redeem(&start(&format!("{SITE}/docs/home.htm")), None)
+        .await
+        .unwrap();
+    assert_eq!(form.fields.first().unwrap().name, "email");
+    let form = core
+        .submit(
+            &access,
+            BTreeMap::from([("email".into(), "fixture@example.com".into())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(form.fields.first().unwrap().name, "code");
+    assert_eq!(
+        core.submit(&access, BTreeMap::from([("code".into(), "123456".into())]))
+            .await
+            .unwrap()
+            .status,
+        "authenticated"
+    );
+    assert_eq!(
+        core.auth_status(&a, other).await.unwrap().get("status"),
+        Some(&json!("login_required"))
+    );
+    let (access, form) = core
+        .redeem(&start(&format!("{other}/manuals/home.htm")), None)
+        .await
+        .unwrap();
+    assert_eq!(form.fields.first().unwrap().kind, "password");
+    assert_eq!(
+        core.submit(
+            &access,
+            BTreeMap::from([("password".into(), "fixture-password".into())])
+        )
+        .await
+        .unwrap()
+        .status,
+        "authenticated"
+    );
+
+    let restored = build(); // New service instance; no site file or in-memory onboarding state.
+    for origin in [SITE, other] {
+        assert_eq!(
+            restored
+                .auth_status(&a, origin)
+                .await
+                .unwrap()
+                .get("status"),
+            Some(&json!("authenticated"))
+        );
+        assert_eq!(
+            restored
+                .auth_status(&b, origin)
+                .await
+                .unwrap()
+                .get("status"),
+            Some(&json!("login_required"))
+        );
+    }
+    let fetch = restored
+        .fetch(&a, &format!("{SITE}/alternate/topic.htm"), 0, None)
+        .await
+        .unwrap();
+    assert!(matches!(&fetch, isoc_core::Retrieved::Json(_)));
+    let doc = match fetch {
+        isoc_core::Retrieved::Json(doc) => doc,
+        _ => Value::Null,
+    };
+    assert_eq!(doc.get("status"), Some(&json!("ok")));
+    assert!(
+        doc.get("text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("Alternate version content")
+    );
+    assert!(
+        restored
+            .fetch(&a, &format!("{SITE}/auth/verify"), 0, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        restored
+            .fetch(&a, &format!("{other}/session/check"), 0, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        restored
+            .fetch(&a, &format!("{other}/%73ession/check"), 0, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        restored
+            .fetch(&a, "https://127.0.0.1/", 0, None)
+            .await
+            .is_err()
+    );
+    let fetch = restored
+        .fetch(&a, "https://unregistered.example.com/document", 0, None)
+        .await
+        .unwrap();
+    assert!(matches!(&fetch, isoc_core::Retrieved::Json(_)));
+    let doc = match fetch {
+        isoc_core::Retrieved::Json(doc) => doc,
+        _ => Value::Null,
+    };
+    assert_eq!(doc.get("status"), Some(&json!("login_required")));
+    assert!(
+        core.redeem(&start(&format!("{SITE}/public/home.htm")), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        core.redeem(&start(&format!("{SITE}/malicious/home.htm")), None)
+            .await
+            .is_err()
+    );
+    let default_search = restored.search(&a, SITE, "Azure vTAP").await.unwrap();
+    assert_eq!(
+        default_search.get("search_mode"),
+        Some(&json!("madcap_exact_word_and"))
+    );
+    assert_eq!(
+        default_search.get("index_url"),
+        Some(&json!(format!("{SITE}/docs/Data/Search.js")))
+    );
+    let alternate = restored
+        .search(&a, &format!("{SITE}/alternate/topic.htm"), "alternate")
+        .await
+        .unwrap();
+    assert_eq!(
+        alternate.get("search_mode"),
+        Some(&json!("madcap_exact_word_and"))
+    );
+    assert_eq!(
+        alternate.get("index_url"),
+        Some(&json!(format!("{SITE}/alternate/Data/Search.js")))
+    );
+    assert_eq!(
+        alternate.pointer("/results/0/url"),
+        Some(&json!(format!("{SITE}/alternate/topic.htm")))
+    );
+    let partial = restored
+        .search(&a, other, "independent manual")
+        .await
+        .unwrap();
+    assert_eq!(partial.get("status"), Some(&json!("partial_search")));
+    assert_eq!(partial.get("search_mode"), Some(&json!("linked_pages")));
+    assert_eq!(partial.get("index_url"), Some(&Value::Null));
+    assert_eq!(
+        partial.pointer("/results/0/url"),
+        Some(&json!(format!("{other}/manuals/home.htm")))
+    );
+    assert_eq!(
+        restored
+            .search(&b, SITE, "Azure")
+            .await
+            .unwrap()
+            .get("status"),
+        Some(&json!("login_required"))
+    );
+    restored.logout(&a, SITE).unwrap();
+    assert_eq!(
+        restored.auth_status(&a, SITE).await.unwrap().get("status"),
+        Some(&json!("login_required"))
+    );
+    assert_eq!(
+        restored.auth_status(&a, other).await.unwrap().get("status"),
+        Some(&json!("authenticated"))
+    );
+    tls.expire();
+    assert_eq!(
+        restored.auth_status(&a, other).await.unwrap().get("status"),
+        Some(&json!("login_required"))
+    );
+}
+
+#[tokio::test]
 async fn login_branding_and_same_origin_icon() {
     let (app, _, _dir) = fixture();
     for (path, content_type, marker) in [

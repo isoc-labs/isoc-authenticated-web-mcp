@@ -29,8 +29,8 @@ pub enum Error {
     /// Unknown or ended connection.
     #[error("connection no longer active")]
     Unauthorized,
-    /// Unconfigured site.
-    #[error("website is not configured")]
+    /// Invalid or unsupported website URL.
+    #[error("website URL is invalid or unsupported")]
     UnsupportedSite,
     /// Concurrent activity limit.
     #[error("busy; retry shortly")]
@@ -150,6 +150,7 @@ impl Drop for Waiting<'_> {
 }
 struct Grant {
     pair: Pair,
+    requested_url: String,
     expires: i64,
 }
 struct Login {
@@ -195,7 +196,7 @@ pub struct Service {
     fixture: Option<Arc<isoc_site::Fixture>>,
 }
 impl Service {
-    /// Start with explicitly configured sites and one persistent encrypted profile store.
+    /// Start with an encrypted profile store; legacy site adapters are optional.
     pub fn new(
         provider: Arc<Provider>,
         profiles: Arc<ProfileStore>,
@@ -206,7 +207,6 @@ impl Service {
         isoc_net::HttpsOrigin::parse(&base).map_err(|_| Error::UnsupportedSite)?;
         if base != provider.config().issuer
             || format!("{base}/mcp") != provider.config().resource
-            || sites.is_empty()
             || sites.len() > 32
         {
             return Err(Error::UnsupportedSite);
@@ -236,13 +236,65 @@ impl Service {
         self.fixture = Some(fixture);
         self
     }
-    fn session(&self, origin: &str, profile: Option<&[u8]>) -> Result<Session, Error> {
-        let site = self.site(origin)?.clone();
+    fn session(&self, site: Site, profile: Option<&[u8]>) -> Result<Session, Error> {
         #[cfg(feature = "test-fixture")]
         if let Some(fixture) = &self.fixture {
             return Ok(fixture.configured_session(site, profile));
         }
         Ok(Session::new(site, profile)?)
+    }
+    fn metadata_key(origin: &str) -> String {
+        format!("site-metadata:{origin}")
+    }
+    fn load_site(&self, subject: &str, origin: &str) -> Result<Option<Site>, Error> {
+        if let Some(data) = self
+            .profiles
+            .load(subject, &Self::metadata_key(origin))
+            .map_err(|_| Error::Internal)?
+        {
+            let site: Site = serde_json::from_slice(&data).map_err(|_| Error::Internal)?;
+            site.validate()?;
+            if site.origin != origin || (site.is_discovered() && !site.discovery_complete()) {
+                return Err(Error::Internal);
+            }
+            return Ok(Some(site));
+        }
+        Ok(self.sites.get(origin).cloned())
+    }
+    fn save_session(&self, pair: &Pair, session: &Session) -> Result<(), Error> {
+        let site = session.site();
+        if site.origin != pair.1 || (site.is_discovered() && !site.discovery_complete()) {
+            return Err(Error::Internal);
+        }
+        let metadata = serde_json::to_vec(site).map_err(|_| Error::Internal)?;
+        let cookies = session.profile()?;
+        // Keep legacy cookie bytes readable by the previous runtime. Metadata is separately
+        // encrypted under the same subject and an origin-specific namespace.
+        let metadata_key = Self::metadata_key(&pair.1);
+        if self
+            .profiles
+            .load(&pair.0, &metadata_key)
+            .map_err(|_| Error::Internal)?
+            .as_deref()
+            != Some(metadata.as_slice())
+        {
+            // Invalidate the old cookie profile before replacing its descriptor.
+            // An interrupted write must not pair old cookies with a new descriptor.
+            self.profiles
+                .delete(&pair.0, &pair.1)
+                .map_err(|_| Error::Internal)?;
+            self.profiles
+                .save(&pair.0, &metadata_key, &metadata)
+                .map_err(|_| Error::Internal)?;
+        }
+        if self.profiles.save(&pair.0, &pair.1, &cookies).is_err() {
+            // Never use a mismatched old cookie jar with newly observed endpoints.
+            self.profiles
+                .delete(&pair.0, &pair.1)
+                .map_err(|_| Error::Internal)?;
+            return Err(Error::Internal);
+        }
+        Ok(())
     }
     fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
         self.state.lock().map_err(|_| Error::Internal)
@@ -258,21 +310,15 @@ impl Service {
             Err(Error::Unauthorized)
         }
     }
-    fn site(&self, origin: &str) -> Result<&Site, Error> {
-        self.sites.get(origin).ok_or(Error::UnsupportedSite)
-    }
-    /// Resolve a document URL against configured HTTPS origins, not document trees.
+    /// Resolve a valid HTTPS document URL without outbound requests.
     pub fn origin_for_url(&self, url: &str) -> Result<String, Error> {
-        self.sites
-            .values()
-            .find(|s| s.document(url).is_ok())
-            .map(|s| s.origin.clone())
-            .ok_or(Error::UnsupportedSite)
+        let (origin, _) = Site::website(url).map_err(|_| Error::UnsupportedSite)?;
+        Ok(origin)
     }
     fn operation(&self, key: &Pair) -> Result<Guard<'_>, Error> {
         let mut state = self.lock()?;
         self.live(&key.0)?;
-        self.site(&key.1)?;
+        isoc_net::HttpsOrigin::parse(&key.1).map_err(|_| Error::UnsupportedSite)?;
         state.admission.acquire(key)?;
         Ok(Guard {
             service: self,
@@ -311,11 +357,11 @@ impl Service {
         state.grants.retain(|_, g| g.expires > now);
         state.logins.retain(|_, l| l.expires > now);
     }
-    /// Issue an expiring one-use link for the caller's configured site.
-    pub fn authenticate(&self, subject: &str, origin: &str) -> Result<Value, Error> {
+    /// Issue an expiring one-use link for a human-selected HTTPS website or protected URL.
+    pub fn authenticate(&self, subject: &str, website: &str) -> Result<Value, Error> {
+        let (origin, requested_url) = Site::website(website).map_err(|_| Error::UnsupportedSite)?;
         let mut state = self.lock()?;
         self.live(subject)?;
-        self.site(origin)?;
         Self::prune(&mut state, self.clock.now());
         let pair = (subject.to_owned(), origin.to_owned());
         if state.admission.active.contains(&pair) || state.logins.values().any(|l| l.pair == pair) {
@@ -330,6 +376,7 @@ impl Service {
             digest(&grant),
             Grant {
                 pair,
+                requested_url,
                 expires: self.clock.now() + GRANT_TTL,
             },
         );
@@ -366,7 +413,7 @@ impl Service {
                 .clone()
         };
         let _guard = self.operation(&pair)?;
-        {
+        let requested_url = {
             let mut state = self.lock()?;
             if state.logins.len() >= MAX_LOGINS {
                 return Err(Error::Busy);
@@ -375,9 +422,23 @@ impl Service {
             if g.expires <= self.clock.now() || g.pair != pair {
                 return Err(Error::InvalidHandoff);
             }
-        }
-        let session = self.session(&pair.1, None)?;
-        let form = session.begin().await?;
+            g.requested_url
+        };
+        let site = if requested_url == format!("{}/", pair.1) {
+            match self.load_site(&pair.0, &pair.1)? {
+                Some(site) if !site.is_discovered() => site,
+                Some(site) => Site::discovery(&format!("{}{}", site.origin, site.probe_path))?,
+                None => Site::discovery(&requested_url)?,
+            }
+        } else {
+            Site::discovery(&requested_url)?
+        };
+        let mut session = self.session(site, None)?;
+        let form = if session.site().is_discovered() {
+            session.begin_discovery().await?
+        } else {
+            session.begin().await?
+        };
         let mut state = self.lock()?;
         self.live(&pair.0)?;
         if state.logins.len() >= MAX_LOGINS {
@@ -451,10 +512,10 @@ impl Service {
             pair,
             expires,
             grant_digest,
-            session,
+            mut session,
             form,
         } = login;
-        let next = session.submit(form, values).await?;
+        let next = session.submit_human(form, values).await?;
         let mut state = self.lock()?;
         self.live(&pair.0)?;
         if expires <= self.clock.now() {
@@ -472,9 +533,7 @@ impl Service {
             state.logins.insert(hash, login);
             Ok(result)
         } else {
-            self.profiles
-                .save(&pair.0, &pair.1, &session.profile()?)
-                .map_err(|_| Error::Internal)?;
+            self.save_session(&pair, &session)?;
             Ok(LoginView {
                 status: "authenticated",
                 website: pair.1,
@@ -497,15 +556,24 @@ impl Service {
         else {
             return Ok(Retrieved::Json(login_required()));
         };
-        let session = self.session(origin, Some(&profile))?;
+        let Some(site) = self.load_site(subject, origin)? else {
+            return Ok(Retrieved::Json(login_required()));
+        };
+        let session = self.session(site, Some(&profile))?;
+        let is_status = matches!(&mode, Query::Status);
         let result = match mode {
             Query::Status => session.probe().await.map(|ok| Retrieved::Json(json!({"status":if ok{"authenticated"}else{"login_required"},"engine":"http","implementation":"rust"}))),
-            Query::Search(q) => session.search(q).await.and_then(|r| serde_json::to_value(r).map(Retrieved::Json).map_err(|_| SiteError::Content)),
+            Query::Search(q, context) => session.search_context(q, context).await.and_then(|r| serde_json::to_value(r).map(Retrieved::Json).map_err(|_| SiteError::Content)),
             Query::Fetch(u,o,r) => session.fetch_content(u,o,r).await.and_then(|result| match result {
                 isoc_site::Fetched::Document(d) => serde_json::to_value(d).map(Retrieved::Json).map_err(|_| SiteError::Content),
                 isoc_site::Fetched::File(f) => Ok(Retrieved::File(Box::new(f))),
             }),
         };
+        // A different document tree may require its own source permission. Keep
+        // the current origin session if its protected probe remains authenticated.
+        let keep_session = !is_status
+            && matches!(&result, Err(SiteError::LoginRequired))
+            && session.probe().await.unwrap_or(false);
         let _state = self.lock()?;
         self.live(subject)?;
         match result {
@@ -517,6 +585,10 @@ impl Service {
                     .map_err(|_| Error::Internal)?;
                 Ok(Retrieved::Json(v))
             }
+            Err(SiteError::LoginRequired) if keep_session => {
+                self.save_session(&pair, &session)?;
+                Ok(Retrieved::Json(login_required()))
+            }
             Err(SiteError::LoginRequired) => {
                 self.profiles
                     .delete(subject, origin)
@@ -524,29 +596,28 @@ impl Service {
                 Ok(Retrieved::Json(login_required()))
             }
             Ok(v) => {
-                self.profiles
-                    .save(subject, origin, &session.profile()?)
-                    .map_err(|_| Error::Internal)?;
+                self.save_session(&pair, &session)?;
                 Ok(v)
             }
             Err(SiteError::AccessDenied) => {
-                self.profiles
-                    .save(subject, origin, &session.profile()?)
-                    .map_err(|_| Error::Internal)?;
+                self.save_session(&pair, &session)?;
                 Err(SiteError::AccessDenied.into())
             }
             Err(e) => Err(e.into()),
         }
     }
     /// Check the current site authentication.
-    pub async fn auth_status(&self, subject: &str, origin: &str) -> Result<Value, Error> {
-        self.query(subject, origin, Query::Status)
+    pub async fn auth_status(&self, subject: &str, website: &str) -> Result<Value, Error> {
+        let origin = self.origin_for_url(website)?;
+        self.query(subject, &origin, Query::Status)
             .await?
             .into_json()
     }
     /// Search authorized source documents.
-    pub async fn search(&self, subject: &str, origin: &str, q: &str) -> Result<Value, Error> {
-        self.query(subject, origin, Query::Search(q))
+    pub async fn search(&self, subject: &str, website: &str, q: &str) -> Result<Value, Error> {
+        let (origin, url) = Site::website(website).map_err(|_| Error::UnsupportedSite)?;
+        let context = (url != format!("{origin}/")).then_some(url.as_str());
+        self.query(subject, &origin, Query::Search(q, context))
             .await?
             .into_json()
     }
@@ -558,19 +629,23 @@ impl Service {
         offset: usize,
         revision: Option<&str>,
     ) -> Result<Retrieved, Error> {
-        let origin = self.origin_for_url(url)?;
-        self.query(subject, &origin, Query::Fetch(url, offset, revision))
+        let (origin, url) = Site::website(url).map_err(|_| Error::UnsupportedSite)?;
+        self.query(subject, &origin, Query::Fetch(&url, offset, revision))
             .await
     }
     /// Delete site-specific grants, login and stored cookies.
-    pub fn logout(&self, subject: &str, origin: &str) -> Result<Value, Error> {
-        let pair = (subject.to_owned(), origin.to_owned());
+    pub fn logout(&self, subject: &str, website: &str) -> Result<Value, Error> {
+        let origin = self.origin_for_url(website)?;
+        let pair = (subject.to_owned(), origin.clone());
         let _guard = self.operation(&pair)?;
         let mut state = self.lock()?;
         state.grants.retain(|_, g| g.pair != pair);
         state.logins.retain(|_, l| l.pair != pair);
         self.profiles
-            .delete(subject, origin)
+            .delete(subject, &origin)
+            .map_err(|_| Error::Internal)?;
+        self.profiles
+            .delete(subject, &Self::metadata_key(&origin))
             .map_err(|_| Error::Internal)?;
         Ok(json!({"status":"logged_out"}))
     }
@@ -619,7 +694,7 @@ fn login_required() -> Value {
 }
 enum Query<'a> {
     Status,
-    Search(&'a str),
+    Search(&'a str, Option<&'a str>),
     Fetch(&'a str, usize, Option<&'a str>),
 }
 
@@ -750,10 +825,19 @@ mod tests {
                 .unwrap(),
             other_origin
         );
-        assert!(
+        assert_eq!(
             svc.origin_for_url("https://outside.example.com/docs/topic.htm")
-                .is_err()
+                .unwrap(),
+            "https://outside.example.com"
         );
+        assert_eq!(
+            svc.auth_status(&a, "https://outside.example.com")
+                .await
+                .unwrap()
+                .get("status"),
+            Some(&json!("login_required"))
+        );
+        assert!(svc.origin_for_url("https://127.0.0.1/").is_err());
         assert!(
             svc.authenticate(&a, &origin)
                 .unwrap()

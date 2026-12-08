@@ -1,13 +1,11 @@
 #![allow(missing_docs, clippy::unwrap_used)]
 use isoc_site::{Session, Site};
 #[tokio::test]
-#[ignore = "explicit live GET-only check against authorized public login page"]
-async fn stellar_get_only() {
-    let sites: Vec<Site> =
-        serde_json::from_str(include_str!("../../../config/sites.example.json")).unwrap();
-    let s = Session::new(sites.first().unwrap().clone(), None).unwrap();
-    assert!(!s.probe().await.unwrap());
-    let f = s.begin().await.unwrap();
-    assert!(f.fields.iter().any(|f| f.kind == "email"));
+#[ignore = "explicit live GET-only check against user-selected authorized login page"]
+async fn discovered_get_only() {
+    let url = std::env::var("ISOC_LIVE_PROTECTED_URL").unwrap();
+    let mut s = Session::new(Site::discovery(&url).unwrap(), None).unwrap();
+    let f = s.begin_discovery().await.unwrap();
+    assert!(!f.fields.is_empty());
     // No form submission, email challenge or authenticated data access.
 }

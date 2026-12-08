@@ -38,8 +38,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .open(lock_path)?;
     state_lock.try_lock()?;
     let state_lock = Arc::new(state_lock);
-    let sites: Vec<Site> =
-        serde_json::from_slice(&std::fs::read(std::env::var("ISOC_SITES_FILE")?)?)?;
+    // Optional compatibility input for sessions created by earlier deployments.
+    // New sites are discovered on user handoff; a fresh service needs no site file.
+    let sites: Vec<Site> = match std::env::var("ISOC_SITES_FILE") {
+        Ok(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
     let clock = Arc::new(SystemClock);
     let mut config = Config::new(&base, &format!("{base}/mcp"));
     if let Ok(extra) = std::env::var("ISOC_EXTRA_CALLBACKS") {

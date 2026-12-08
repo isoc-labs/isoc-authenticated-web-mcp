@@ -6,8 +6,8 @@ AI access to authenticated technical documentation using each connection's own a
 - Five tools: authenticate, auth_status, search, fetch, logout.
 - Accountless OAuth consent; website login through a short-lived private link.
 - HTTP-only Rust runtime; no server-side browser or external identity provider.
-- Configured HTTPS sites; initial supported site is Stellar Cyber documentation.
-- Native site search, MadCap exact-word search, or explicitly partial linked-page search. Fetch returns source URL and revision-checked text pages.
+- Candidate: user-selected protected HTTPS URLs, without a required site/vendor configuration file.
+- Candidate: origin-wide authorized fetch and context-specific published-index discovery (MadCap), with explicitly partial linked-page search when no supported index is found. Legacy native search adapters remain compatible.
 
 ## Build and test
 

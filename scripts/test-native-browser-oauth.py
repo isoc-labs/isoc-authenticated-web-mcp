@@ -117,12 +117,6 @@ def callback_server(host):
 def run(binary, only_host=None):
     with tempfile.TemporaryDirectory(prefix="isoc-native-oauth-") as path:
         root = pathlib.Path(path)
-        sites = root / "sites.json"
-        sites.write_text(json.dumps([{
-            "origin": SITE, "login_path": "/auth/login", "auth_prefix": "/auth/",
-            "probe_path": "/docs/home.htm",
-            "content_marker": "Fixture",
-        }]))
         backend_port = free_port()
         env = os.environ.copy()
         # Never inherit a deployed policy, client registry or state location.
@@ -131,7 +125,7 @@ def run(binary, only_host=None):
                 del env[name]
         env.update({
             "ISOC_BASE_URL": BASE, "ISOC_BIND": f"127.0.0.1:{backend_port}",
-            "ISOC_STATE_DIR": str(root / "state"), "ISOC_SITES_FILE": str(sites),
+            "ISOC_STATE_DIR": str(root / "state"),
             "ISOC_STATIC_CLIENTS": json.dumps([{"client_id": "s_browser_fixture",
                 "redirect_uris": ["http://127.0.0.1:8765/oauth/callback"]}]),
         })

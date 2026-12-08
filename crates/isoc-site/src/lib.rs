@@ -50,8 +50,8 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Maximum characters in one fetch response.
 pub const PAGE_CHARS: usize = 20_000;
 
-/// Explicit configuration; paths are not discovered by sending credentials to arbitrary URLs.
-#[derive(Clone, Debug, Deserialize)]
+/// Site metadata learned from a human-approved login flow, or a legacy adapter.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Site {
     /// Exact HTTPS origin.
     pub origin: String,
@@ -76,6 +76,10 @@ pub struct Site {
     pub return_parameter: Option<String>,
     /// Optional published search index.
     pub search_index: Option<String>,
+    /// Observed authentication endpoints for a user-onboarded site.
+    /// None represents a legacy deployment-supplied adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovered_auth_paths: Option<std::collections::BTreeSet<String>>,
 }
 fn default_search() -> String {
     "q".to_owned()
@@ -84,9 +88,126 @@ fn identifier(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 impl Site {
-    /// Validate the configured boundaries.
+    /// Normalize a user-selected HTTPS origin or URL without performing network I/O.
+    pub fn website(raw: &str) -> Result<(String, String), SiteError> {
+        if raw.len() > 4096 {
+            return Err(SiteError::Scope);
+        }
+        let rest = raw.strip_prefix("https://").ok_or(SiteError::Scope)?;
+        let authority = rest.split(['/', '?', '#']).next().ok_or(SiteError::Scope)?;
+        let origin = format!("https://{authority}");
+        let policy = HttpsOrigin::parse(&origin).map_err(|_| SiteError::Scope)?;
+        let url = if raw == origin {
+            format!("{origin}/")
+        } else {
+            raw.to_owned()
+        };
+        policy.check(&url).map_err(|_| SiteError::Scope)?;
+        Ok((origin, url))
+    }
+    /// Start from a protected URL supplied by the user, not a vendor-specific adapter.
+    pub fn discovery(raw: &str) -> Result<Self, SiteError> {
+        let (origin, url) = Self::website(raw)?;
+        let probe_path = url
+            .strip_prefix(&origin)
+            .ok_or(SiteError::Scope)?
+            .to_owned();
+        Ok(Self {
+            origin,
+            probe_path,
+            login_path: String::new(),
+            auth_prefix: String::new(),
+            legacy_search_root: None,
+            content_marker: String::new(),
+            search_path: None,
+            search_parameter: default_search(),
+            return_parameter: None,
+            search_index: None,
+            discovered_auth_paths: Some(Default::default()),
+        })
+    }
+    /// Whether authentication endpoints are discovered from a user-approved login flow.
+    pub fn is_discovered(&self) -> bool {
+        self.discovered_auth_paths.is_some()
+    }
+    /// A discovered profile must contain actual observed login endpoints before reuse.
+    pub fn discovery_complete(&self) -> bool {
+        self.discovered_auth_paths
+            .as_ref()
+            .is_some_and(|p| !p.is_empty() && !self.login_path.is_empty())
+    }
+    fn decoded_path(path: &str) -> Result<std::borrow::Cow<'_, str>, SiteError> {
+        percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .map_err(|_| SiteError::Scope)
+    }
+    fn is_auth_path(&self, path: &str) -> Result<bool, SiteError> {
+        let decoded = Self::decoded_path(path)?;
+        if let Some(paths) = &self.discovered_auth_paths {
+            for p in paths {
+                if Self::decoded_path(p)? == decoded {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let prefix = Self::decoded_path(&self.auth_prefix)?;
+        Ok(decoded.starts_with(prefix.as_ref()) || decoded == prefix.trim_end_matches('/'))
+    }
+    /// Check an observed login endpoint before accepting it into the dynamic flow.
+    pub(crate) fn observed_auth_path(&self, raw: &str) -> Result<String, SiteError> {
+        if !self.is_discovered() {
+            return Err(SiteError::Scope);
+        }
+        let url = self.scoped(raw, "/")?;
+        let probe = self.scoped(&format!("{}{}", self.origin, self.probe_path), "/")?;
+        if Self::decoded_path(url.path())? == Self::decoded_path(probe.path())? {
+            // The probe must remain independently verifiable as protected content.
+            return Err(SiteError::Scope);
+        }
+        Ok(url.path().to_owned())
+    }
+    pub(crate) fn record_auth(&mut self, raw: &str) -> Result<(), SiteError> {
+        let path = self.observed_auth_path(raw)?;
+        let paths = self
+            .discovered_auth_paths
+            .as_mut()
+            .ok_or(SiteError::Scope)?;
+        if paths.len() >= 16 && !paths.contains(&path) {
+            return Err(SiteError::Size);
+        }
+        if self.login_path.is_empty() {
+            self.login_path = path.clone();
+        }
+        paths.insert(path);
+        Ok(())
+    }
+    /// Validate the configured or discovered boundaries.
     pub fn validate(&self) -> Result<(), SiteError> {
         let policy = HttpsOrigin::parse(&self.origin).map_err(|_| SiteError::Scope)?;
+        if let Some(paths) = &self.discovered_auth_paths {
+            self.document(&format!("{}{}", self.origin, self.probe_path))?;
+            if paths.len() > 16
+                || !self.auth_prefix.is_empty()
+                || !self.content_marker.is_empty()
+                || self.legacy_search_root.is_some()
+                || self.search_path.is_some()
+                || self.return_parameter.is_some()
+                || self.search_index.is_some()
+                || (paths.is_empty() != self.login_path.is_empty())
+                || (!paths.is_empty() && !paths.contains(&self.login_path))
+            {
+                return Err(SiteError::Scope);
+            }
+            for path in paths {
+                if path.contains(['?', '#'])
+                    || self.observed_auth_path(&format!("{}{}", self.origin, path))? != *path
+                {
+                    return Err(SiteError::Scope);
+                }
+            }
+            return Ok(());
+        }
         for path in [&self.login_path, &self.auth_prefix, &self.probe_path]
             .into_iter()
             .chain(self.search_path.iter())
@@ -128,13 +249,7 @@ impl Site {
     pub fn document(&self, raw: &str) -> Result<Url, SiteError> {
         let url = self.scoped(raw, "/")?;
         // The source may decode unreserved URL characters before routing.
-        let path = percent_encoding::percent_decode_str(url.path())
-            .decode_utf8()
-            .map_err(|_| SiteError::Scope)?;
-        let prefix = percent_encoding::percent_decode_str(&self.auth_prefix)
-            .decode_utf8()
-            .map_err(|_| SiteError::Scope)?;
-        if path.starts_with(prefix.as_ref()) || path == prefix.trim_end_matches('/') {
+        if self.is_auth_path(url.path())? {
             return Err(SiteError::Scope);
         }
         Ok(url)
@@ -153,7 +268,16 @@ impl Site {
     }
     /// Check authentication path and exact origin.
     pub fn authentication(&self, raw: &str) -> Result<Url, SiteError> {
-        self.scoped(raw, &self.auth_prefix)
+        if self.is_discovered() {
+            let url = self.scoped(raw, "/")?;
+            if self.is_auth_path(url.path())? {
+                Ok(url)
+            } else {
+                Err(SiteError::Scope)
+            }
+        } else {
+            self.scoped(raw, &self.auth_prefix)
+        }
     }
     fn scoped(&self, raw: &str, prefix: &str) -> Result<Url, SiteError> {
         HttpsOrigin::parse(&self.origin)
@@ -296,10 +420,22 @@ impl Page {
     pub fn authenticated(&self, site: &Site, url: &str) -> bool {
         site.document(url).is_ok()
             && !self.requires_login(site, url)
-            && self
-                .authentication_text
-                .to_lowercase()
-                .contains(&site.content_marker.to_lowercase())
+            && if site.is_discovered() {
+                // Discovery began with a verified login form reached from the protected probe.
+                // A subsequent GET must reach that same protected path without a login form.
+                site.discovery_complete()
+                    && !self.authentication_text.trim().is_empty()
+                    && Url::parse(url)
+                        .ok()
+                        .zip(Url::parse(&format!("{}{}", site.origin, site.probe_path)).ok())
+                        .is_some_and(|(actual, probe)| {
+                            actual.path() == probe.path() && actual.query() == probe.query()
+                        })
+            } else {
+                self.authentication_text
+                    .to_lowercase()
+                    .contains(&site.content_marker.to_lowercase())
+            }
     }
     /// Return a Unicode-character page with a revision that prevents mixed versions.
     pub fn chunk(
