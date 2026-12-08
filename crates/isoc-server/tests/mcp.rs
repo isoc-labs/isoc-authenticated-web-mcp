@@ -64,7 +64,7 @@ fn fixture() -> (Router, Arc<Provider>, tempfile::TempDir) {
     let provider = Arc::new(Provider::open(None, Config::new(BASE, RES), clock.clone()).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let profiles = Arc::new(ProfileStore::open(dir.path(), StoreKey::from_bytes([9; 32])).unwrap());
-    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap();
+    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs"}"#).unwrap();
     let core = Arc::new(
         Service::new(
             provider.clone(),
@@ -353,7 +353,7 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
     let provider = Arc::new(Provider::open(None, Config::new(BASE, RES), clock.clone()).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let profiles = Arc::new(ProfileStore::open(dir.path(), StoreKey::from_bytes([8; 32])).unwrap());
-    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
     let tls = Arc::new(isoc_site::Fixture::start().await);
     let core = Arc::new(
         Service::new(
@@ -442,6 +442,34 @@ async fn authenticated_file_wire_resources_ranges_and_original_bytes() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(form.get("status"), Some(&json!("authenticated")));
+    // A different document tree on the same authorized origin is not a different site.
+    for (access, expected) in [(&a, "ok"), (&b, "login_required")] {
+        let (_, alternate) = post(
+            &app,
+            "/mcp",
+            HOST,
+            Some(access),
+            None,
+            invoke(
+                "fetch",
+                json!({"url":format!("{SITE}/alternate/topic.htm")}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            alternate.pointer("/result/structuredContent/status"),
+            Some(&json!(expected))
+        );
+        if expected == "ok" {
+            assert!(
+                alternate
+                    .pointer("/result/structuredContent/text")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .contains("Alternate version content")
+            );
+        }
+    }
     let url = format!("{SITE}/docs/topic.htm");
     let (_, html) = post(
         &app,

@@ -61,8 +61,10 @@ pub struct Site {
     pub auth_prefix: String,
     /// Protected probe path.
     pub probe_path: String,
-    /// Document path prefix.
-    pub document_prefix: String,
+    /// Legacy MadCap index directory; never a document authorization boundary.
+    /// New profiles derive the index directory from the probe URL.
+    #[serde(default, rename = "document_prefix")]
+    legacy_search_root: Option<String>,
     /// Text marker on the authenticated probe.
     pub content_marker: String,
     /// Optional native search path.
@@ -85,14 +87,10 @@ impl Site {
     /// Validate the configured boundaries.
     pub fn validate(&self) -> Result<(), SiteError> {
         let policy = HttpsOrigin::parse(&self.origin).map_err(|_| SiteError::Scope)?;
-        for path in [
-            &self.login_path,
-            &self.auth_prefix,
-            &self.probe_path,
-            &self.document_prefix,
-        ]
-        .into_iter()
-        .chain(self.search_path.iter())
+        for path in [&self.login_path, &self.auth_prefix, &self.probe_path]
+            .into_iter()
+            .chain(self.search_path.iter())
+            .chain(self.legacy_search_root.iter())
         {
             if !path.starts_with('/') || path.contains(['?', '#']) {
                 return Err(SiteError::Scope);
@@ -102,16 +100,18 @@ impl Site {
                 .map_err(|_| SiteError::Scope)?;
         }
         if !self.auth_prefix.ends_with('/')
-            || !self.document_prefix.ends_with('/')
             || !self.login_path.starts_with(&self.auth_prefix)
-            || !self.probe_path.starts_with(&self.document_prefix)
-            || self.document_prefix.starts_with(&self.auth_prefix)
-            || self.auth_prefix.starts_with(&self.document_prefix)
+            || self
+                .document(&format!("{}{}", self.origin, self.probe_path))
+                .is_err()
+            || self.legacy_search_root.as_ref().is_some_and(|p| {
+                !p.ends_with('/') || self.document(&format!("{}{}", self.origin, p)).is_err()
+            })
             || self.content_marker.trim().is_empty()
             || self
                 .search_path
                 .as_ref()
-                .is_some_and(|s| !s.starts_with(&self.document_prefix))
+                .is_some_and(|s| self.document(&format!("{}{}", self.origin, s)).is_err())
             || self.search_index.as_deref().is_some_and(|s| s != "madcap")
             || (self.search_path.is_some() && self.search_index.is_some())
             || !identifier(&self.search_parameter)
@@ -124,9 +124,32 @@ impl Site {
         }
         Ok(())
     }
-    /// Check document path and exact origin.
+    /// Check the exact authenticated origin; exclude authentication endpoints.
     pub fn document(&self, raw: &str) -> Result<Url, SiteError> {
-        self.scoped(raw, &self.document_prefix)
+        let url = self.scoped(raw, "/")?;
+        // The source may decode unreserved URL characters before routing.
+        let path = percent_encoding::percent_decode_str(url.path())
+            .decode_utf8()
+            .map_err(|_| SiteError::Scope)?;
+        let prefix = percent_encoding::percent_decode_str(&self.auth_prefix)
+            .decode_utf8()
+            .map_err(|_| SiteError::Scope)?;
+        if path.starts_with(prefix.as_ref()) || path == prefix.trim_end_matches('/') {
+            return Err(SiteError::Scope);
+        }
+        Ok(url)
+    }
+    /// Locate the published MadCap index relative to the probe or legacy index root.
+    pub fn search_asset(&self, name: &str) -> Result<Url, SiteError> {
+        let root = self
+            .legacy_search_root
+            .as_deref()
+            .unwrap_or(&self.probe_path);
+        let base = self.document(&format!("{}{}", self.origin, root))?;
+        let url = base
+            .join(&format!("Data/{name}"))
+            .map_err(|_| SiteError::Scope)?;
+        self.document(url.as_str())
     }
     /// Check authentication path and exact origin.
     pub fn authentication(&self, raw: &str) -> Result<Url, SiteError> {
@@ -145,7 +168,7 @@ impl Site {
     /// Resolve an HTML link, discard its fragment, and enforce document scope.
     pub fn document_link(&self, base: &str, href: &str) -> Result<Url, SiteError> {
         let base = self.document(base)?;
-        // Relative links may navigate up within the explicitly configured document tree.
+        // Relative links may navigate across document trees on the same origin.
         // Absolute URLs are checked before the URL parser can normalize them.
         if href.starts_with("https://") {
             self.document(href.split('#').next().unwrap_or_default())?;

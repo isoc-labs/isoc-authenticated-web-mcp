@@ -97,13 +97,21 @@ async fn handle(
                 ],
             )
         }
-        ("GET", p) if p.starts_with("/docs/") && !authenticated => {
+        ("GET", p)
+            if (p.starts_with("/docs/") || p.starts_with("/alternate/")) && !authenticated =>
+        {
             response(302, "text/html", "", &[("location", "/auth/login")])
         }
         ("GET", "/docs/home.htm") => response(
             200,
             "text/html",
             "<title>Private docs</title>Private docs <a href='topic.htm'>Azure vTAP</a>",
+            &[],
+        ),
+        ("GET", "/alternate/topic.htm") => response(
+            200,
+            "text/html",
+            "<title>Alternate manual</title><main>Alternate version content</main>",
             &[],
         ),
         ("GET", "/docs/search.htm") => response(
@@ -352,7 +360,7 @@ impl Fixture {
     }
     #[cfg(test)]
     fn session(&self, profile: Option<&[u8]>) -> Session {
-        let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+        let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
         self.configured_session(site, profile)
     }
     /// Expire all synthetic site sessions.
@@ -414,8 +422,15 @@ async fn actual_https_form_otp_index_fetch_and_expiry() {
     let url = &results.results.first().unwrap().url;
     let doc = a.fetch(url, 0, None).await.unwrap();
     assert!(doc.text.contains("Azure vTAP test fixture 한글"));
+    let alternate = "https://docs.example.com/alternate/topic.htm";
+    let doc = a.fetch(alternate, 0, None).await.unwrap();
+    assert!(doc.text.contains("Alternate version content"));
     let b = fixture.session(None);
     assert!(!b.probe().await.unwrap());
+    assert!(matches!(
+        b.fetch(alternate, 0, None).await,
+        Err(SiteError::LoginRequired)
+    ));
     assert!(matches!(
         b.fetch(url, 0, None).await,
         Err(SiteError::LoginRequired)

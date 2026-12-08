@@ -261,7 +261,7 @@ impl Service {
     fn site(&self, origin: &str) -> Result<&Site, Error> {
         self.sites.get(origin).ok_or(Error::UnsupportedSite)
     }
-    /// Resolve a document URL only against configured document scopes.
+    /// Resolve a document URL against configured HTTPS origins, not document trees.
     pub fn origin_for_url(&self, url: &str) -> Result<String, Error> {
         self.sites
             .values()
@@ -726,7 +726,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let profiles =
             Arc::new(ProfileStore::open(temp.path(), StoreKey::from_bytes([3; 32])).unwrap());
-        let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap();
+        let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs"}"#).unwrap();
         let origin = site.origin.clone();
         let mut other = site.clone();
         other.origin = "https://kb.example.com".to_owned();

@@ -424,8 +424,7 @@ impl Session {
         .map_err(|_| SiteError::Transport)?
     }
     async fn asset(&self, name: &str) -> Result<String, SiteError> {
-        let url = self.url(&format!("{}Data/{name}", self.site.document_prefix));
-        self.site.document(&url)?;
+        let url = self.site.search_asset(name)?.to_string();
         let response = self
             .client
             .get(&url)
@@ -788,7 +787,7 @@ mod tests {
     use super::*;
     use reqwest::cookie::CookieStore as _;
     fn site() -> Site {
-        serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap()
+        serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs"}"#).unwrap()
     }
     #[test]
     fn human_form_only_exposes_labels() {

@@ -120,7 +120,7 @@ def run(binary, only_host=None):
         sites = root / "sites.json"
         sites.write_text(json.dumps([{
             "origin": SITE, "login_path": "/auth/login", "auth_prefix": "/auth/",
-            "probe_path": "/docs/home.htm", "document_prefix": "/docs/",
+            "probe_path": "/docs/home.htm",
             "content_marker": "Fixture",
         }]))
         backend_port = free_port()

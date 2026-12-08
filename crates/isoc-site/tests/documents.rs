@@ -2,7 +2,7 @@
 use isoc_site::{Page, Site, SiteError};
 
 fn site() -> Site {
-    serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap()
+    serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs","search_index":"madcap"}"#).unwrap()
 }
 
 #[test]
@@ -34,6 +34,58 @@ fn exact_scope_and_relative_links() {
     invalid.auth_prefix = "/docs/".to_owned();
     assert!(invalid.validate().is_err());
 }
+#[test]
+fn authenticated_origin_is_independent_of_document_tree() {
+    let s = site();
+    for path in [
+        "/alternate/topic.htm",
+        "/older/manual.pdf",
+        "/public/guide.htm",
+    ] {
+        let url = format!("{}{}", s.origin, path);
+        assert!(s.document(&url).is_ok(), "{url}");
+    }
+    assert_eq!(
+        s.document_link(
+            "https://docs.example.com/docs/home.htm",
+            "../alternate/topic.htm"
+        )
+        .unwrap()
+        .as_str(),
+        "https://docs.example.com/alternate/topic.htm"
+    );
+    for path in ["/auth/logout", "/auth", "/%61uth/logout", "/auth/%6cogout"] {
+        assert!(
+            s.document(&format!("{}{}", s.origin, path)).is_err(),
+            "{path}"
+        );
+    }
+    assert!(
+        s.document("https://other.example.com/alternate/topic.htm")
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_document_prefix_only_locates_search_index() {
+    let s: Site = serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/nested/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+    s.validate().unwrap();
+    assert_eq!(
+        s.search_asset("Search.js").unwrap().as_str(),
+        "https://docs.example.com/docs/Data/Search.js"
+    );
+    assert!(
+        s.document("https://docs.example.com/alternate/topic.htm")
+            .is_ok()
+    );
+    assert!(s.document("https://docs.example.com/auth").is_err());
+    let default = site();
+    assert_eq!(
+        default.search_asset("Search.js").unwrap().as_str(),
+        "https://docs.example.com/docs/Data/Search.js"
+    );
+}
+
 #[test]
 fn data_only_extraction() {
     let p = Page::parse("<title>Private docs</title><main>Network &amp; 한글 <a href='a.htm'>Reference</a></main><script>not document content</script><style>not CSS content</style><template>not template content</template>").unwrap();

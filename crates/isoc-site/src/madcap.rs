@@ -300,10 +300,7 @@ impl Search {
     ) -> Result<Vec<(usize, u64, Link)>, SiteError> {
         self.budget(text)?;
         let map = parse_amd(text)?;
-        let base = format!(
-            "{}{}Data/SearchTopic_Chunk{chunk}.js",
-            site.origin, site.document_prefix
-        );
+        let base = site.search_asset(&format!("SearchTopic_Chunk{chunk}.js"))?;
         let mut out = Vec::new();
         for id in ids {
             let row = map.get(&id.to_string()).ok_or(SiteError::Content)?;
@@ -315,7 +312,7 @@ impl Search {
                 .get("t")
                 .and_then(Value::as_str)
                 .ok_or(SiteError::Content)?;
-            let Ok(url) = site.document_link(&base, href) else {
+            let Ok(url) = site.document_link(base.as_str(), href) else {
                 continue;
             };
             let path = url.path().to_ascii_lowercase();

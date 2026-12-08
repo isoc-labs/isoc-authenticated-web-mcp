@@ -27,7 +27,7 @@ fn literal_only_and_bounds() {
 }
 #[test]
 fn exact_and_and_scoped_topics() {
-    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
     let meta = Metadata::parse("define({s:['a','b'],t:[0,10]})").unwrap();
     assert_eq!(meta.stem_chunks, 2);
     assert!(Metadata::parse("define({s:['a'],t:[0,0]})").is_err());
@@ -57,7 +57,7 @@ fn exact_and_and_scoped_topics() {
 
 #[test]
 fn title_phrase_and_full_document_rank_above_incidental_matches() {
-    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
+    let site:Site=serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs","search_index":"madcap"}"#).unwrap();
     let mut search = Search::new("Data Lake").unwrap();
     let results = search
         .topics(
