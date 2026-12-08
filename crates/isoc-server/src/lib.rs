@@ -55,11 +55,11 @@ fn tool(name: &'static str, description: &'static str, properties: Value, requir
     )
 }
 fn tools() -> Vec<Tool> {
-    let website = json!({"website":{"type":"string","description":"Configured HTTPS website origin, e.g. https://docs.stellarcyber.ai"}});
+    let website = json!({"website":{"type":"string","description":"HTTPS website origin or protected document URL. For first sign-in use the protected URL that redirects to its login form."}});
     vec![
         tool(
             "authenticate",
-            "Request a short-lived human website sign-in link. Present it to the user; never ask for a password or OTP in chat.",
+            "Request a short-lived human website sign-in link. For a new site pass a protected HTTPS document URL. The service discovers supported same-origin HTTP login forms when the user opens the link. Present it to the user; never ask for a password or OTP in chat.",
             website.clone(),
             json!(["website"]),
         ),
@@ -71,7 +71,7 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "search",
-            "Search current authorized source documents; use authenticate when login_required.",
+            "Search authorized source documents using the website origin or an explicit document URL as context. Published indexes are discovered when available; linked-page search is partial. Use authenticate when login_required.",
             json!({"website":{"type":"string"},"query":{"type":"string","maxLength":1024}}),
             json!(["website", "query"]),
         ),

@@ -88,6 +88,10 @@ pub struct SearchResult {
     pub implementation: &'static str,
     /// Search implementation.
     pub search_mode: &'static str,
+    /// Starting document or URL chosen for this search.
+    pub search_context: String,
+    /// Exact index URL when a published index is used.
+    pub index_url: Option<String>,
     /// Ranking strategy and whether bounded body enrichment was available.
     pub ranking_mode: &'static str,
     /// Number of candidate documents successfully examined for ranking.
@@ -123,6 +127,10 @@ impl Session {
         let client = build_cookie_client(&origin, &ClientSettings::default(), Arc::clone(&jar))
             .map_err(|_| SiteError::Transport)?;
         Ok(Self { site, client, jar })
+    }
+    /// The validated site descriptor, including any observed authentication endpoints.
+    pub fn site(&self) -> &Site {
+        &self.site
     }
     /// Export session-only data for immediate encrypted storage by the owner.
     pub fn profile(&self) -> Result<Vec<u8>, SiteError> {
@@ -203,6 +211,9 @@ impl Session {
                         .and_then(|h| h.to_str().ok())
                         .ok_or(SiteError::Content)?;
                     let target = resolve(&self.site, &url, location)?;
+                    if !login && self.site.authentication(&target).is_ok() {
+                        return Err(SiteError::LoginRequired);
+                    }
                     self.policy(&target, login, false)?;
                     url = target;
                     fields = None;
@@ -269,8 +280,28 @@ impl Session {
             Err(e) => Err(e),
         }
     }
+    /// Discover an HTTP login form by following the user-selected protected URL.
+    /// No network request is made until the human opens the sign-in handoff.
+    pub async fn begin_discovery(&mut self) -> Result<LoginForm, SiteError> {
+        if !self.site.is_discovered() || self.site.discovery_complete() {
+            return Err(SiteError::Scope);
+        }
+        let (body, actual) = self
+            .request(self.url(&self.site.probe_path), true, None)
+            .await?;
+        if !Page::parse(&body)?.login_form {
+            return Err(SiteError::Content);
+        }
+        self.site.record_auth(&actual)?;
+        let form = login_form(&self.site, &actual, &body)?;
+        self.site.record_auth(&form.target)?;
+        Ok(form)
+    }
     /// Begin the human HTTP authentication workflow. No credentials are requested from the AI.
     pub async fn begin(&self) -> Result<LoginForm, SiteError> {
+        if self.site.is_discovered() {
+            return Err(SiteError::Scope);
+        }
         let mut url = self.site.authentication(&self.url(&self.site.login_path))?;
         if let Some(parameter) = &self.site.return_parameter {
             url.query_pairs_mut()
@@ -279,12 +310,48 @@ impl Session {
         let (body, url) = self.request(url.to_string(), true, None).await?;
         login_form(&self.site, &url, &body)
     }
+    /// Submit a user-entered discovered form; record only actual same-origin form endpoints.
+    pub async fn submit_human(
+        &mut self,
+        form: LoginForm,
+        values: BTreeMap<String, String>,
+    ) -> Result<Option<LoginForm>, SiteError> {
+        if !self.site.is_discovered() {
+            return self.submit(form, values).await;
+        }
+        let (body, actual) = self.send_form(form, values).await?;
+        let page = Page::parse(&body)?;
+        if !page.login_form && self.probe().await? {
+            return Ok(None);
+        }
+        if !page.login_form {
+            return Err(SiteError::LoginRequired);
+        }
+        self.site.record_auth(&actual)?;
+        let next = login_form(&self.site, &actual, &body)?;
+        self.site.record_auth(&next.target)?;
+        Ok(Some(next))
+    }
     /// Submit the current one-use form on behalf of the human. The core owns the grant lifecycle.
     pub async fn submit(
         &self,
         form: LoginForm,
         values: BTreeMap<String, String>,
     ) -> Result<Option<LoginForm>, SiteError> {
+        if self.site.is_discovered() {
+            return Err(SiteError::Scope);
+        }
+        let (body, url) = self.send_form(form, values).await?;
+        if Page::parse(&body)?.authenticated(&self.site, &url) && self.probe().await? {
+            return Ok(None);
+        }
+        Ok(Some(login_form(&self.site, &url, &body)?))
+    }
+    async fn send_form(
+        &self,
+        form: LoginForm,
+        values: BTreeMap<String, String>,
+    ) -> Result<(String, String), SiteError> {
         if values.len() != form.fields.len()
             || form.fields.iter().any(|f| {
                 !values
@@ -296,11 +363,7 @@ impl Session {
         }
         let mut data = form.hidden;
         data.extend(values);
-        let (body, url) = self.request(form.target, true, Some(data)).await?;
-        if Page::parse(&body)?.authenticated(&self.site, &url) && self.probe().await? {
-            return Ok(None);
-        }
-        Ok(Some(login_form(&self.site, &url, &body)?))
+        self.request(form.target, true, Some(data)).await
     }
     /// Read one protected HTML document with revision-checked continuation.
     pub async fn fetch(
@@ -325,9 +388,7 @@ impl Session {
             return Err(SiteError::Scope);
         }
         self.site.document(url)?;
-        if !self.probe().await? {
-            return Err(SiteError::LoginRequired);
-        }
+        // The requested resource, not a version-specific login seed, is authoritative.
         tokio::time::timeout(Duration::from_secs(30), async {
             let result = self
                 .request_raw(
@@ -338,7 +399,7 @@ impl Session {
                 )
                 .await;
             let (response, actual) = match result {
-                Err(SiteError::AccessDenied) if !self.probe().await? => {
+                Err(SiteError::AccessDenied) if matches!(self.probe().await, Ok(false)) => {
                     return Err(SiteError::LoginRequired);
                 }
                 other => other?,
@@ -423,9 +484,8 @@ impl Session {
         .await
         .map_err(|_| SiteError::Transport)?
     }
-    async fn asset(&self, name: &str) -> Result<String, SiteError> {
-        let url = self.url(&format!("{}Data/{name}", self.site.document_prefix));
-        self.site.document(&url)?;
+    async fn asset_at(&self, url: &str) -> Result<String, SiteError> {
+        let url = self.site.document(url)?.to_string();
         let response = self
             .client
             .get(&url)
@@ -433,8 +493,11 @@ impl Session {
             .await
             .map_err(|_| SiteError::Transport)?;
         let status = response.status().as_u16();
-        if matches!(status, 401 | 403) {
+        if status == 401 {
             return Err(SiteError::LoginRequired);
+        }
+        if status == 403 {
+            return Err(SiteError::AccessDenied);
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let location = response
@@ -447,6 +510,9 @@ impl Session {
                 return Err(SiteError::LoginRequired);
             }
             return Err(SiteError::Scope);
+        }
+        if status == 404 {
+            return Err(SiteError::NotFound);
         }
         if status != 200
             || !response
@@ -461,15 +527,54 @@ impl Session {
     }
     /// Search the configured HTTP site. Partial linked-page searches are explicitly labeled.
     pub async fn search(&self, query: &str) -> Result<SearchResult, SiteError> {
+        self.search_context(query, None).await
+    }
+    /// Search a user-selected same-origin document tree, independently of login.
+    pub async fn search_context(
+        &self,
+        query: &str,
+        context: Option<&str>,
+    ) -> Result<SearchResult, SiteError> {
         if query.trim().is_empty() || query.len() > 1024 {
             return Err(SiteError::Content);
         }
-        if !self.probe().await? {
-            return Err(SiteError::LoginRequired);
+        let default_context = self.url(&self.site.probe_path);
+        let start = self.site.document(context.unwrap_or(&default_context))?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            if context.is_some() {
+                // Validate the selected document itself, even when the original seed is gone.
+                self.fetch(start.as_str(), 0, None).await?;
+            } else if !self.probe().await? {
+                return Err(SiteError::LoginRequired);
+            }
+            self.search_inner(query, start, context.is_some()).await
+        })
+        .await
+        .map_err(|_| SiteError::Transport)?
+    }
+    async fn discover_index(&self, start: &Url) -> Result<Option<(Url, String)>, SiteError> {
+        // A published index is evidence, not an assumption based on a vendor or version.
+        // Probe only the selected directory and its ancestors (bounded to four).
+        let mut directory = start.join("./").map_err(|_| SiteError::Scope)?;
+        for _ in 0..4 {
+            let candidate = directory
+                .join("Data/Search.js")
+                .map_err(|_| SiteError::Scope)?;
+            match self.asset_at(candidate.as_str()).await {
+                Ok(text) if madcap::Metadata::parse(&text).is_ok() => {
+                    return Ok(Some((candidate, text)));
+                }
+                Ok(_) | Err(SiteError::NotFound | SiteError::Content | SiteError::AccessDenied) => {
+                }
+                Err(e) => return Err(e),
+            }
+            let parent = directory.join("../").map_err(|_| SiteError::Scope)?;
+            if parent == directory {
+                break;
+            }
+            directory = parent;
         }
-        tokio::time::timeout(Duration::from_secs(30), self.search_inner(query))
-            .await
-            .map_err(|_| SiteError::Transport)?
+        Ok(None)
     }
     async fn ranking_page(&self, url: &str, search: &madcap::Search) -> Result<usize, SiteError> {
         let (body, actual) = self.request(url.to_owned(), false, None).await?;
@@ -554,13 +659,20 @@ impl Session {
         )
     }
 
-    async fn search_inner(&self, query: &str) -> Result<SearchResult, SiteError> {
+    async fn search_inner(
+        &self,
+        query: &str,
+        start: Url,
+        explicit_context: bool,
+    ) -> Result<SearchResult, SiteError> {
         let started = tokio::time::Instant::now();
         let mut result = SearchResult {
             status: "ok",
             engine: "http",
             implementation: "rust",
             search_mode: "native",
+            search_context: start.to_string(),
+            index_url: None,
             ranking_mode: "site_order",
             ranking_pages_examined: 0,
             results: Vec::new(),
@@ -568,8 +680,17 @@ impl Session {
             pages_examined: None,
             untrusted_content: true,
         };
-        if self.site.search_index.as_deref() == Some("madcap") {
-            let meta_text = self.asset("Search.js").await?;
+        let index = if !explicit_context && self.site.search_index.as_deref() == Some("madcap") {
+            let url = self.site.search_asset("Search.js")?;
+            let text = self.asset_at(url.as_str()).await?;
+            Some((url, text))
+        } else if explicit_context || self.site.is_discovered() {
+            self.discover_index(&start).await?
+        } else {
+            None
+        };
+        if let Some((index_url, meta_text)) = index {
+            result.index_url = Some(index_url.to_string());
             let meta = madcap::Metadata::parse(&meta_text)?;
             let mut search = madcap::Search::new(query)?;
             search.budget(&meta_text)?;
@@ -577,8 +698,11 @@ impl Session {
                 let names: Vec<_> = (start..(start + 4).min(meta.stem_chunks))
                     .map(|n| format!("SearchStem_Chunk{n}.js"))
                     .collect();
-                let batch =
-                    futures_util::future::join_all(names.iter().map(|n| self.asset(n))).await;
+                let batch = futures_util::future::join_all(names.iter().map(|n| async {
+                    let url = index_url.join(n).map_err(|_| SiteError::Scope)?;
+                    self.asset_at(url.as_str()).await
+                }))
+                .await;
                 for body in batch {
                     search.add_stem(&body?)?;
                 }
@@ -591,11 +715,17 @@ impl Session {
                     .iter()
                     .map(|(n, _)| format!("SearchTopic_Chunk{n}.js"))
                     .collect();
-                let batch =
-                    futures_util::future::join_all(names.iter().map(|n| self.asset(n))).await;
+                let batch = futures_util::future::join_all(names.iter().map(|n| async {
+                    let url = index_url.join(n).map_err(|_| SiteError::Scope)?;
+                    self.asset_at(url.as_str()).await
+                }))
+                .await;
                 for ((n, ids), body) in group.iter().zip(batch) {
                     count += ids.len();
-                    topics.extend(search.topics(&self.site, *n, ids, &body?)?);
+                    let topic_url = index_url
+                        .join(&format!("SearchTopic_Chunk{n}.js"))
+                        .map_err(|_| SiteError::Scope)?;
+                    topics.extend(search.topics_at(&self.site, topic_url.as_str(), ids, &body?)?);
                 }
             }
             result.search_mode = "madcap_exact_word_and";
@@ -608,7 +738,7 @@ impl Session {
                 result.ranking_mode,
                 result.ranking_pages_examined,
             ) = self.rerank(&search, candidates, deadline).await;
-        } else if let Some(path) = &self.site.search_path {
+        } else if !explicit_context && let Some(path) = &self.site.search_path {
             let mut url = self.site.document(&self.url(path))?;
             url.query_pairs_mut()
                 .append_pair(&self.site.search_parameter, query);
@@ -642,7 +772,7 @@ impl Session {
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect();
-            let mut queue = VecDeque::from([self.url(&self.site.probe_path)]);
+            let mut queue = VecDeque::from([start.to_string()]);
             let mut seen = BTreeSet::new();
             while let Some(url) = queue.pop_front() {
                 if seen.len() >= 12 {
@@ -720,7 +850,11 @@ fn login_form(site: &Site, url: &str, body: &str) -> Result<LoginForm, SiteError
             continue;
         }
         let target = resolve(site, url, form.value().attr("action").unwrap_or(url))?;
-        if site.authentication(&target).is_err() {
+        if site.is_discovered() {
+            if site.observed_auth_path(&target).is_err() {
+                continue;
+            }
+        } else if site.authentication(&target).is_err() {
             continue;
         }
         let mut hidden = BTreeMap::new();
@@ -788,7 +922,7 @@ mod tests {
     use super::*;
     use reqwest::cookie::CookieStore as _;
     fn site() -> Site {
-        serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","document_prefix":"/docs/","content_marker":"Private docs"}"#).unwrap()
+        serde_json::from_str(r#"{"origin":"https://docs.example.com","login_path":"/auth/login","auth_prefix":"/auth/","probe_path":"/docs/home.htm","content_marker":"Private docs"}"#).unwrap()
     }
     #[test]
     fn human_form_only_exposes_labels() {
